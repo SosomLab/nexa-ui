@@ -678,6 +678,9 @@ pub struct TextBox {
     line_lay: std::cell::RefCell<Vec<MlLine>>,
     /// `line_lay`를 만든 본문 세대(`EditState::rev`) — 낡은 배치로는 좌표를 주지 않는다(nexa-sql 09-24 자동/수동 팝업 위치 불일치).
     lay_rev: std::cell::Cell<u64>,
+    /// ★ 긴 줄의 접두 폭 캐시(nexa-sql T-182 · 11-29 실측: 줄바꿈 없는 1 MB 한 줄 = 다시 그릴 때마다 0.23초 — 캐럿 줄과 그 줄
+    /// 그리기가 페인트마다 줄 전체의 글자 폭을 다시 쟀다). 열쇠가 같으면 다시 재지 않는다 · 긴 줄([`LONG_LINE`] 이상)만 · 몇 개만 둔다.
+    long_w: std::cell::RefCell<Vec<(LongKey, Rc<Vec<i32>>)>>,
     /// ★ 세로 이동의 **목표 x**(Sublime `xpos` · nexa-sql 사용자 09-19): ↑/↓를 연달아 누르는 동안 처음 출발한 시각 열을
     /// 기억해, 빈 줄·짧은 줄을 지나도 긴 줄에서 다시 그 열로 돌아온다. 다른 캐럿 이동·편집이면 비운다.
     goal_x: Option<i32>,
@@ -1052,6 +1055,12 @@ struct MinimapKey {
     colors: [u32; 6],
 }
 
+/// 이 바이트 수 이상인 줄 = "긴 줄": 접두 폭을 캐시하고(페인트마다 다시 재지 않는다) 구문 강조를 하지 않는다(줄 전체 토큰화가
+/// 페인트마다 돈다). 보통의 소스 줄은 여기에 닿지 않는다 — 줄바꿈 없는 JSON·XML·한 줄 덤프가 대상.
+const LONG_LINE: usize = 4096;
+/// 긴 줄 캐시의 열쇠: (편집 판, 줄 시작 글자 인덱스, 바이트 길이, 글꼴 열쇠, 앞뒤 64바이트 지문).
+type LongKey = (u64, usize, usize, i32, u64);
+
 /// 멀티라인 한 줄의 화면 배치(클릭 매핑용 · 페인트가 채운다).
 #[derive(Clone, Debug)]
 struct MlLine {
@@ -1177,6 +1186,7 @@ impl TextBox {
             sl_range: std::cell::Cell::new((0, 0)),
             line_lay: std::cell::RefCell::new(Vec::new()),
             lay_rev: std::cell::Cell::new(u64::MAX),
+            long_w: std::cell::RefCell::new(Vec::new()),
             goal_x: None,
             hangul: crate::hangul::Composer::new(),
             ime_late: None,
@@ -3009,6 +3019,41 @@ impl TextBox {
         out
     }
 
+    /// 줄의 접두 폭(글자 경계 x · 길이 = 글자 수 + 1). 긴 줄은 캐시에서 — 열쇠가 같으면 다시 재지 않는다. `cache` = false면
+    /// (조합 중인 줄 등) 늘 새로 잰다.
+    fn prefix_widths(
+        &self,
+        ctx: &mut dyn DrawCtx,
+        line: &str,
+        start: usize,
+        font_key: i32,
+        cache: bool,
+    ) -> Rc<Vec<i32>> {
+        if !cache || line.len() < LONG_LINE {
+            let mut w = Vec::new();
+            ctx.text_prefix_widths(line, &mut w);
+            return Rc::new(w);
+        }
+        let b = line.as_bytes();
+        let mut fp = 0xcbf2_9ce4_8422_2325u64;
+        for &x in b[..64].iter().chain(&b[b.len() - 64..]) {
+            fp = (fp ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let key: LongKey = (self.edit.rev(), start, line.len(), font_key, fp);
+        if let Some((_, w)) = self.long_w.borrow().iter().find(|(k, _)| *k == key) {
+            return w.clone();
+        }
+        let mut w = Vec::new();
+        ctx.text_prefix_widths(line, &mut w);
+        let w = Rc::new(w);
+        let mut c = self.long_w.borrow_mut();
+        if c.len() >= 8 {
+            c.remove(0);
+        }
+        c.push((key, w.clone()));
+        w
+    }
+
     fn line_widths_max(&self, ctx: &mut dyn DrawCtx, font_key: i32) -> i32 {
         const PROBE_N: i32 = 400;
         const MONO_FAST_MIN: usize = 2000;
@@ -3845,6 +3890,7 @@ impl TextBox {
             self.ime_late_note(&pre);
         }
         self.edit.set_text(text);
+        self.long_w.borrow_mut().clear();
     }
 
     /// 본문 교체 + **보기 유지**: 캐럿은 같은 줄·열(넘치면 마지막 줄/줄 끝)로 · 세로 스크롤은 그 자리(마지막 줄 안으로) —
@@ -4603,13 +4649,12 @@ impl TextBox {
         // 가로 스크롤(08-17) — 캐럿 열이 보이도록 따라간다(긴 줄·드래그 자동 스크롤).
         let (caret_start, caret_str) = rows_src.get(caret_line.min(n_rows - 1));
         let caret_col = disp_caret.saturating_sub(caret_start);
-        let mut cw = Vec::new();
-        ctx.text_prefix_widths(&caret_str, &mut cw);
+        let font_key = ctx.text_width("0");
+        let cw = self.prefix_widths(ctx, &caret_str, caret_start, font_key, preedit_n == 0);
         let caret_px = cw.get(caret_col).copied().unwrap_or(0);
         // 콘텐츠 크기(스크롤바·클램프용) — 모든 줄의 최대 폭 + 총 높이. on_event가 폰트를 못 재므로 여기서 실측한다.
         // ★ 줄별 폭은 캐시하고 **버퍼의 변경 기록으로 바뀐 줄만** 다시 잰다(T-142 · 종전 = 편집마다 전 행 해시 비교).
         //   접기 모드는 가로 스크롤이 없어 폭이 필요 없다. preedit는 폭에 넣지 않는다(조합 중 몇 글자).
-        let font_key = ctx.text_width("0");
         let wrap_key = (self.wrap, if self.wrap { avail } else { 0 });
         let content_w = if self.wrap {
             avail
@@ -4957,8 +5002,7 @@ impl TextBox {
                 }
             }
             let view = clipv(Rect::new(tx, y, avail, lh)).unwrap_or(Rect::new(tx, y, avail, 0));
-            let mut w = Vec::new();
-            ctx.text_prefix_widths(line_str, &mut w);
+            let w = self.prefix_widths(ctx, line_str, *start_idx, font_key, preedit_n == 0);
             // 선택 반전(줄 범위와 겹치는 부분만 · 뷰포트로 클립 · 텍스트 아래 먼저 · 구간마다).
             for (a, e) in sels.iter().copied() {
                 let (ls, le) = (*start_idx, *start_idx + line_len);
@@ -5055,7 +5099,12 @@ impl TextBox {
                 // 글자별 색 = 구문 토큰 색 → 레인보우 괄호 덮어쓰기(같은 색 런으로 묶어 그린다).
                 let lchars: Vec<char> = line_str.chars().collect();
                 let mut colors: Vec<Color> = vec![theme.text; lchars.len()];
-                if let Some(h) = &self.highlighter {
+                // 긴 줄은 강조하지 않는다(줄 전체 토큰화가 페인트마다 돈다 · [`LONG_LINE`]).
+                let hl = self
+                    .highlighter
+                    .as_ref()
+                    .filter(|_| line_str.len() < LONG_LINE);
+                if let Some(h) = hl {
                     if let Some(w) = rows_src.wrapped.as_deref().filter(|w| li < w.len()) {
                         // ★ 접기 모드(nexa-sql 사용자 11-14): 논리 줄 전체를 한 번 토큰화하고 조각은 자기 글자 몫만 쓴다 —
                         //   넘어간 조각도 줄 주석·문자열 색이 이어진다(`hl_state` = 이 논리 줄의 시작 상태).
@@ -8262,6 +8311,45 @@ c  d",
         assert!(!t.column_dragging());
         t.on_event(&ch('.'), &mut inv);
         assert_eq!(t.text(), "a.d\ne.h\ni.l", "블록이 한 번에 대체된다");
+    }
+}
+
+#[cfg(test)]
+mod long_line_tests {
+    use super::*;
+    use crate::controls::ProbeCtx;
+
+    /// 긴 줄의 접두 폭은 캐시에서 온다 — 값은 새로 잰 것과 같고, 글이 바뀌면 다시 잰다(nexa-sql T-182).
+    #[test]
+    fn long_line_prefix_widths_are_cached_and_follow_edits() {
+        let theme = crate::theme::Theme::dark();
+        let mut inv = Invalidations::default();
+        let mut t = TextBox::new("").with_multiline();
+        t.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+        let long: String = "ab ".repeat(LONG_LINE);
+        t.set_text(&format!("{long}\nshort"));
+        t.paint(&mut ProbeCtx, &theme);
+        // 긴 줄 하나만 캐시에 든다(짧은 줄은 넣지 않는다) · 다시 그려도 늘지 않는다.
+        assert_eq!(t.long_w.borrow().len(), 1);
+        t.paint(&mut ProbeCtx, &theme);
+        assert_eq!(t.long_w.borrow().len(), 1);
+        let cached = t.long_w.borrow()[0].1.clone();
+        let mut fresh = Vec::new();
+        DrawCtx::text_prefix_widths(&mut ProbeCtx, &long, &mut fresh);
+        assert_eq!(*cached, fresh);
+        // 화면 좌표 캐시도 같은 폭에서 나온다.
+        let lay = t.line_lay.borrow();
+        assert_eq!(lay[0].xs.len(), fresh.len());
+        drop(lay);
+        // 글을 고치면 열쇠(편집 판 · 길이)가 달라져 새로 잰다.
+        t.set_focused(true);
+        t.on_event(&InputEvent::Char { c: 'x', now_ms: 0 }, &mut inv);
+        t.paint(&mut ProbeCtx, &theme);
+        let n = t.text().lines().next().map_or(0, |l| l.chars().count());
+        assert!(t.long_w.borrow().iter().any(|(_, w)| w.len() == n + 1));
+        // 통째로 갈아 끼우면 캐시를 비운다.
+        t.set_text("x");
+        assert!(t.long_w.borrow().is_empty());
     }
 }
 
