@@ -41,6 +41,73 @@ pub fn parse(kind: CellKind, s: &str) -> Option<String> {
     }
 }
 
+/// ★ 시간대 붙은 시각(TIMESTAMP WITH TIME ZONE · timestamptz · datetimeoffset — nexa-sql T-533): 끝의 UTC 오프셋을 떼어 읽고
+/// 정규형 `YYYY-MM-DD HH:MM:SS[.f] ±HH:MM`로 돌려준다. 받는 오프셋 꼴 = ` +09:00` · `+09:00` · `+0900` · `+09` · `-05:30` · `Z`.
+/// 오프셋이 없으면 [`parse`]와 같다(서버가 세션 시간대로 본다). `now`·`today` 토큰도 그대로. 실패 = `None`.
+#[must_use]
+pub fn parse_tz(s: &str) -> Option<String> {
+    let t = s.trim();
+    if token(t).is_some() {
+        return parse(CellKind::DateTime, t);
+    }
+    match split_offset(t) {
+        Some((body, off)) => {
+            let base = parse(CellKind::DateTime, body)?;
+            Some(format!("{base} {off}"))
+        }
+        None => parse(CellKind::DateTime, t),
+    }
+}
+
+/// 정규형 글의 끝에 붙은 오프셋 `±HH:MM`(앞에 공백 하나) — 호스트가 "이 값에 시간대가 붙었는가"를 볼 때 쓴다.
+#[must_use]
+pub fn offset_of(normalized: &str) -> Option<&str> {
+    let (body, off) = normalized.rsplit_once(' ')?;
+    let b = off.as_bytes();
+    (b.len() == 6
+        && (b[0] == b'+' || b[0] == b'-')
+        && b[3] == b':'
+        && b[1..3].iter().chain(&b[4..6]).all(u8::is_ascii_digit)
+        && body.contains(' '))
+    .then_some(off)
+}
+
+/// 글 끝의 오프셋을 뗀다 → (앞부분, 정규 오프셋 `±HH:MM`). 날짜의 `-`와 헷갈리지 않게 **시각 뒤**(`:`가 나온 다음)의 부호만 본다.
+fn split_offset(t: &str) -> Option<(&str, String)> {
+    if let Some(body) = t.strip_suffix(['Z', 'z']) {
+        let body = body.trim_end();
+        return (body.contains(':')).then(|| (body, "+00:00".to_string()));
+    }
+    let colon = t.find(':')?;
+    let at = colon + t[colon..].rfind(['+', '-'])?;
+    let (body, off) = (t[..at].trim_end(), &t[at..]);
+    let sign = &off[..1];
+    let digits = &off[1..];
+    let (h, m) = match digits.split_once(':') {
+        Some((h, m)) => (h, m),
+        None if digits.len() == 4 => (&digits[..2], &digits[2..]),
+        None => (digits, "00"),
+    };
+    if h.is_empty()
+        || h.len() > 2
+        || m.len() != 2
+        || !h.bytes().all(|b| b.is_ascii_digit())
+        || !m.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let (hh, mm) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+    // UTC 오프셋 범위 = -12:00 ~ +14:00.
+    if hh > 14
+        || mm > 59
+        || (hh == 14 && mm > 0)
+        || (sign == "-" && (hh > 12 || (hh == 12 && mm > 0)))
+    {
+        return None;
+    }
+    Some((body, format!("{sign}{hh:02}:{mm:02}")))
+}
+
 fn token(t: &str) -> Option<&'static str> {
     match t.to_ascii_lowercase().as_str() {
         "now" | "sysdate" | "systimestamp" | "current_timestamp" | "getdate" | "getdate()"
@@ -185,6 +252,44 @@ fn fmt_time((h, m, s, frac): (u32, u32, u32, String)) -> String {
 mod tests {
     use super::*;
     use CellKind::{Date, DateTime, Time};
+
+    #[test]
+    fn time_zone_offsets() {
+        for (input, want) in [
+            (
+                "2025-01-02 03:04:05.000001 -05:30",
+                "2025-01-02 03:04:05.000001 -05:30",
+            ),
+            ("2025-01-02 03:04:05 +09:00", "2025-01-02 03:04:05 +09:00"),
+            ("2025-01-02 03:04:05+09:00", "2025-01-02 03:04:05 +09:00"),
+            ("2025-01-02 03:04:05.5+00", "2025-01-02 03:04:05.5 +00:00"),
+            ("2025-01-02T03:04:05+0530", "2025-01-02 03:04:05 +05:30"),
+            ("2025-01-02T03:04:05Z", "2025-01-02 03:04:05 +00:00"),
+            ("2025/1/2 3:04 -5", "2025-01-02 03:04:00 -05:00"),
+            // 오프셋이 없으면 보통 시각과 같다.
+            ("2025-01-02 03:04:05", "2025-01-02 03:04:05"),
+            ("2025-01-02", "2025-01-02 00:00:00"),
+            ("now", "now"),
+        ] {
+            assert_eq!(parse_tz(input).as_deref(), Some(want), "{input}");
+        }
+        for bad in [
+            "2025-01-02 03:04:05 +15:00",
+            "2025-01-02 03:04:05 -13:00",
+            "2025-01-02 03:04:05 +09:60",
+            "2025-01-02 03:04:05 +9:0",
+            "2025-01-02 03:04:05 +",
+            "Z",
+            "2025-13-02 03:04:05 +09:00",
+        ] {
+            assert_eq!(parse_tz(bad), None, "{bad}");
+        }
+        // 보통 시각 검사는 오프셋을 받지 않는다(시간대 없는 열에 오프셋을 조용히 버리지 않게).
+        assert_eq!(parse(DateTime, "2025-01-02 03:04:05 +09:00"), None);
+        assert_eq!(offset_of("2025-01-02 03:04:05.5 -05:30"), Some("-05:30"));
+        assert_eq!(offset_of("2025-01-02 03:04:05"), None);
+        assert_eq!(offset_of("2025-01-02 +09:00"), None);
+    }
 
     #[test]
     fn dates() {

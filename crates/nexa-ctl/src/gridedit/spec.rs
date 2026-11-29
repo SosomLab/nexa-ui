@@ -95,6 +95,9 @@ pub struct CellSpec {
     /// 기본값 식(서버 몫 · 새 행에서 비우면 `DEFAULT`로 보낼 근거).
     pub default: Option<String>,
     pub read_only: bool,
+    /// ★ 시간대 붙은 시각 열(TIMESTAMP WITH [LOCAL] TIME ZONE · timestamptz · datetimeoffset — nexa-sql T-533): 입력에 UTC
+    /// 오프셋(`±HH:MM`)을 받는다 · 아니면 오프셋이 붙은 글은 거절한다(조용히 버리지 않는다).
+    pub tz: bool,
 }
 
 impl CellSpec {
@@ -107,6 +110,7 @@ impl CellSpec {
             nullable: true,
             default: None,
             read_only: false,
+            tz: false,
         }
     }
     #[must_use]
@@ -132,6 +136,23 @@ impl CellSpec {
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self
+    }
+    /// 시간대 붙은 시각 열로 표시한다(입력에 오프셋 허용).
+    #[must_use]
+    pub fn with_tz(mut self, on: bool) -> Self {
+        self.tz = on;
+        self
+    }
+
+    /// 타입 이름이 **시간대 붙은 시각**인가: `TIMESTAMP(6) WITH TIME ZONE` · `TIMESTAMP WITH LOCAL TIME ZONE` · `timestamptz` ·
+    /// `timestamp with time zone` · `DATETIMEOFFSET`(`without time zone`은 아님).
+    #[must_use]
+    pub fn tz_from_type_name(ty: &str) -> bool {
+        let u = ty.trim().to_ascii_uppercase();
+        if u.contains("WITHOUT TIME ZONE") {
+            return false;
+        }
+        u.contains("TIME ZONE") || u.starts_with("TIMESTAMPTZ") || u.starts_with("DATETIMEOFFSET")
     }
 
     /// `VARCHAR2(30)` · `NVARCHAR(100)` · `CHAR(8 CHAR)` 같은 타입 이름에서 글자 수 상한을 뽑는다(문자 종류만).
@@ -197,11 +218,14 @@ impl CellSpec {
                 if raw.trim().is_empty() {
                     return Ok(Some(String::new()));
                 }
-                datetime::parse(self.kind, raw)
-                    .map(Some)
-                    .ok_or(EditError::NotDateTime {
-                        expected: datetime::expected_form(self.kind),
-                    })
+                let parsed = if self.tz && self.kind == CellKind::DateTime {
+                    datetime::parse_tz(raw)
+                } else {
+                    datetime::parse(self.kind, raw)
+                };
+                parsed.map(Some).ok_or(EditError::NotDateTime {
+                    expected: datetime::expected_form(self.kind),
+                })
             }
         }
     }
@@ -349,6 +373,33 @@ mod tests {
             Ok(Some("2026-09-26 14:05:00".into()))
         );
         assert_eq!(d.validate(Some("today")), Ok(Some("today".into())));
+        // 시간대 열만 오프셋을 받는다(정규형으로) · 보통 시각 열은 거절한다.
+        assert!(matches!(
+            d.validate(Some("2026-09-26 14:05:07 +09:00")),
+            Err(EditError::NotDateTime { .. })
+        ));
+        let z = CellSpec::new("z", CellKind::DateTime).with_tz(true);
+        assert_eq!(
+            z.validate(Some("2026-09-26 14:05:07.5+09")),
+            Ok(Some("2026-09-26 14:05:07.5 +09:00".into()))
+        );
+        assert_eq!(
+            z.validate(Some("2026-09-26 14:05")),
+            Ok(Some("2026-09-26 14:05:00".into()))
+        );
+        for (ty, want) in [
+            ("TIMESTAMP(6) WITH TIME ZONE", true),
+            ("TIMESTAMP WITH LOCAL TIME ZONE", true),
+            ("timestamptz", true),
+            ("timestamp with time zone", true),
+            ("timestamp without time zone", false),
+            ("DATETIMEOFFSET(7)", true),
+            ("TIMESTAMP(6)", false),
+            ("DATE", false),
+            ("datetime2", false),
+        ] {
+            assert_eq!(CellSpec::tz_from_type_name(ty), want, "{ty}");
+        }
         assert!(matches!(
             d.validate(Some("26th")),
             Err(EditError::NotDateTime { .. })
