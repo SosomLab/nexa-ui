@@ -663,6 +663,9 @@ pub struct TextBox {
     indent_spaces: bool,
     /// 탭/공백 들여쓰기 = 정지점(다음 탭 폭 배수 열까지 · 기본) 또는 절대(늘 탭 폭) — nexa-sql `editor.tab_stops`(사용자 09-16).
     tab_stops: bool,
+    /// ★ 보이지 않는 글자(U+00A0 · 폭 없는 공백 · 제어 문자 …)를 `<0xa0>` 꼴 코드로 그린다(멀티라인 · nexa-sql
+    ///   `editor.invisible_codes`). 글자는 하나인 채 코드 글 폭을 차지한다 — 캐럿·선택·클릭은 한 글자 단위.
+    invisible_codes: bool,
     gutter_px: std::cell::Cell<i32>,
     /// 멀티라인 스크롤바(08-18 · 대화 입력창과 동일 컨트롤 · 상하+좌우 · 자동 숨김).
     ml_bars: super::ScrollBars,
@@ -1179,6 +1182,7 @@ impl TextBox {
             tab_size: 4,
             indent_spaces: false,
             tab_stops: true,
+            invisible_codes: false,
             gutter_px: std::cell::Cell::new(0),
             ml_bars: super::ScrollBars::new(),
             ml_content: std::cell::Cell::new((0, 0)),
@@ -1863,6 +1867,11 @@ impl TextBox {
     /// 탭/공백 적용 방식 — `true` = 정지점(앞 글자 수를 고려해 1~탭 폭 칸 · Golden/Sublime 관례) · `false` = 절대(늘 탭 폭).
     pub fn set_tab_stops(&mut self, on: bool) {
         self.tab_stops = on;
+    }
+
+    /// 보이지 않는 글자를 코드(`<0xa0>`)로 그리는가(멀티라인만 · 기본 끔). 폭 캐시의 열쇠에 들어가므로 바꾸면 다시 잰다.
+    pub fn set_invisible_codes(&mut self, on: bool) {
+        self.invisible_codes = on;
     }
 
     /// 휠 스크롤을 **줄 경계에 맞춰** 그리는가(`true` = 행 단위 · `false` = 픽셀 단위 기본). 잔여 px는 두 모드 모두
@@ -4520,7 +4529,10 @@ impl TextBox {
             // ★ 접기 자리는 줄별 캐시에서(바뀐 줄만 다시 잰다 · [`WrapCache`]). 조합 중에는 캐럿 줄의 글이 버퍼와 다르므로
             //   그 줄 하나만 캐시를 건너뛰어 그때그때 접는다(나머지 줄은 캐시 그대로).
             let lines = Self::logical_lines(&display);
-            let key = (avail, ctx.text_width("0"));
+            let key = (
+                avail,
+                ctx.text_width("0") * 2 + i32::from(self.invisible_codes),
+            );
             self.wrap_cache_sync(key, lines.len());
             let live_line = (preedit_n > 0).then(|| tbuf.line_of(caret_i));
             let mut rows: Vec<(usize, &str)> = Vec::with_capacity(lines.len());
@@ -4649,7 +4661,8 @@ impl TextBox {
         // 가로 스크롤(08-17) — 캐럿 열이 보이도록 따라간다(긴 줄·드래그 자동 스크롤).
         let (caret_start, caret_str) = rows_src.get(caret_line.min(n_rows - 1));
         let caret_col = disp_caret.saturating_sub(caret_start);
-        let font_key = ctx.text_width("0");
+        // 폭 캐시 열쇠 = 글꼴(0의 폭) + 코드 표시 여부(바꾸면 같은 글의 폭이 달라진다).
+        let font_key = ctx.text_width("0") * 2 + i32::from(self.invisible_codes);
         let cw = self.prefix_widths(ctx, &caret_str, caret_start, font_key, preedit_n == 0);
         let caret_px = cw.get(caret_col).copied().unwrap_or(0);
         // 콘텐츠 크기(스크롤바·클램프용) — 모든 줄의 최대 폭 + 총 높이. on_event가 폰트를 못 재므로 여기서 실측한다.
@@ -6585,7 +6598,10 @@ impl Widget for TextBox {
         nexa_gfx::text::set_tab_cols(u32::from(self.tab_size.max(1)));
         nexa_gfx::text::set_tab_stops(self.tab_stops);
         if self.multiline {
+            // ★ 코드 표시는 이 상자의 페인트 동안만 켠다(측정·그리기·캐럿이 같은 값 · 끝나면 되돌려 다른 컨트롤은 종전대로).
+            let prev = nexa_gfx::text::set_invisible_codes(self.invisible_codes);
             self.paint_multiline(ctx, theme);
+            nexa_gfx::text::set_invisible_codes(prev);
             return;
         }
         let b = self.base.bounds;

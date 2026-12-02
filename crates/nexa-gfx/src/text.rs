@@ -263,6 +263,65 @@ pub fn tab_stops() -> bool {
     TAB_STOPS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+thread_local! {
+    /// ★ 보이지 않는 글자를 코드로 그리는가([`set_invisible_codes`]) — 그리는 스레드의 상태(탭 폭과 달리 **범위를 좁혀** 쓴다:
+    ///   편집기 글상자가 자기 페인트 동안만 켠다 → 라벨·그리드 칸은 종전대로).
+    static INVISIBLE_CODES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// ★ 보이지 않는 글자(줄바꿈 없는 공백 U+00A0 · 폭 없는 공백 · 제어 문자 …)를 `<0xa0>` 꼴 코드로 그린다(Sublime Text).
+/// 켜면 측정과 그리기가 함께 바뀐다 = 그 글자는 **한 글자**인 채로 코드 글 폭만큼 자리를 차지한다(캐럿·선택·클릭은 한 글자 단위).
+/// 돌려주는 값 = 앞 상태(호출자가 끝나고 되돌린다). nexa-sql `editor.invisible_codes`.
+pub fn set_invisible_codes(on: bool) -> bool {
+    INVISIBLE_CODES.with(|c| c.replace(on))
+}
+
+/// 보이지 않는 글자를 코드로 그리는 중인가.
+#[must_use]
+pub fn invisible_codes() -> bool {
+    INVISIBLE_CODES.with(std::cell::Cell::get)
+}
+
+/// 코드로 그릴 글자인가 — 눈에 안 보이거나 보통 공백과 구별되지 않아 글(특히 SQL)을 깨뜨리는 것들. 순수.
+/// 탭 · 줄바꿈(`\n` · `\r`) · 보통 공백(U+0020)은 아니다(탭·공백 표시는 따로 있다).
+#[must_use]
+pub fn is_invisible_code(c: char) -> bool {
+    match c {
+        '\t' | '\n' | '\r' | ' ' => false,
+        '\u{0}'..='\u{1f}' | '\u{7f}'..='\u{a0}' | '\u{ad}' => true,
+        '\u{34f}' | '\u{61c}' | '\u{180e}' => true,
+        '\u{2000}'..='\u{200f}' | '\u{2028}'..='\u{202f}' | '\u{205f}'..='\u{206f}' => true,
+        '\u{3000}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' => true,
+        _ => false,
+    }
+}
+
+/// 글에 코드로 그릴 글자가 있는가(켜져 있을 때만 참) — 셰이핑처럼 글자 단위 규칙을 건너뛰는 경로가 물러나는 데 쓴다.
+#[must_use]
+pub fn has_invisible_code(text: &str) -> bool {
+    invisible_codes() && text.chars().any(is_invisible_code)
+}
+
+/// 코드 글(`<0xa0>` · 소문자 16진 · 앞 0 없음 — Sublime Text와 같은 꼴). `buf`에 써서 빌려준다(할당 없음).
+pub fn invisible_code_label(c: char, buf: &mut [u8; 12]) -> &str {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let v = c as u32;
+    let digits = ((32 - v.leading_zeros()).div_ceil(4)).max(1) as usize;
+    buf[..3].copy_from_slice(b"<0x");
+    for i in 0..digits {
+        buf[3 + i] = HEX[((v >> (4 * (digits - 1 - i))) & 0xf) as usize];
+    }
+    buf[3 + digits] = b'>';
+    core::str::from_utf8(&buf[..4 + digits]).unwrap_or("<?>")
+}
+
+/// 코드 글의 색 = 본문 색을 중간 회색 쪽으로 반쯤(밝은·어두운 테마 모두에서 본문보다 흐리다 · 배경을 몰라도 된다).
+fn invisible_code_color(c: Color) -> Color {
+    let (r, g, b) = c.rgb();
+    let mix = |v: u8| u32::from(v) * 45 / 100 + 0x80 * 55 / 100;
+    Color((mix(r) << 16) | (mix(g) << 8) | mix(b))
+}
+
 use crate::surface::{Color, Surface};
 use ab_glyph::{Font as _, FontRef, ScaleFont as _};
 use std::collections::HashMap;
@@ -1087,10 +1146,13 @@ impl Font {
     #[must_use]
     pub fn measure_from_styled(&self, text: &str, size: f32, start_rel: f32, bold: bool) -> f32 {
         let mut local = 0f32;
+        let codes = invisible_codes();
         for c in text.chars() {
             local += if c == '\t' {
                 let rel = (start_rel + local).ceil();
                 rel + self.tab_advance(size, rel) - (start_rel + local)
+            } else if codes && is_invisible_code(c) {
+                self.invisible_code_advance(c, size, bold)
             } else {
                 Self::control_advance(c)
                     .unwrap_or_else(|| self.advance_of(self.face_index_for(c), c, size, bold))
@@ -1115,6 +1177,16 @@ impl Font {
     /// 그 외 제어(CR 등) = 폭 0. 측정과 그리기가 같은 규칙을 쓰므로 캐럿 좌표도 일관된다.
     fn control_advance(c: char) -> Option<f32> {
         c.is_control().then_some(0.0)
+    }
+
+    /// ★ 코드로 그리는 글자 하나의 전진 폭 = 코드 글(`<0xa0>`)의 글자 폭 합(0부터 차례로 접는다 — 측정과 그리기가 이 값 하나를 쓴다).
+    fn invisible_code_advance(&self, c: char, size: f32, bold: bool) -> f32 {
+        let mut buf = [0u8; 12];
+        let mut w = 0f32;
+        for l in invisible_code_label(c, &mut buf).chars() {
+            w += self.advance_of(self.face_index_for(l), l, size, bold);
+        }
+        w
     }
 
     /// `size`에서의 어센트(베이스라인 위 높이, px) — 상단 기준 배치를 베이스라인으로 변환.
@@ -1186,7 +1258,21 @@ impl Font {
         let mut pen = x;
         // 베이스라인은 정수로 스냅(캐시 비트맵은 y 서브픽셀을 갖지 않는다 — 한 줄 안에서 일관).
         let base_y = y.round() as i32;
+        let codes = invisible_codes();
         for ch in text.chars() {
+            // ★ 보이지 않는 글자 = 코드 글을 흐린 색으로 그리고 그 폭만큼 옮긴다(글자는 여전히 하나 · 측정과 같은 폭).
+            if codes && is_invisible_code(ch) {
+                let mut buf = [0u8; 12];
+                let label = invisible_code_label(ch, &mut buf);
+                let plain = TextStyle {
+                    bold: style.bold,
+                    italic: false,
+                };
+                let dim = invisible_code_color(color);
+                self.draw_styled(surface, pen, y, size, dim, label, clip, plain, pen);
+                pen += self.invisible_code_advance(ch, size, style.bold);
+                continue;
+            }
             // ★ 탭 = 원점(`tab_origin` · 줄 시작 x) 기준 다음 정지점까지 폭만 옮긴다(글리프 없음 · 측정과 같은 올림 규칙).
             if ch == '\t' {
                 let rel = (pen - tab_origin).ceil();
@@ -1257,7 +1343,11 @@ impl Font {
         }
         #[cfg(feature = "shaping")]
         {
-            if !text_shaping() || text.is_empty() || text.chars().any(char::is_control) {
+            if !text_shaping()
+                || text.is_empty()
+                || text.chars().any(char::is_control)
+                || has_invisible_code(text)
+            {
                 return None;
             }
             let mut out = Vec::with_capacity(text.len());
@@ -1717,5 +1807,105 @@ mod bitmap_glyph_tests {
             "a b\u{1F389}",
         );
         assert!(adv > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod invisible_code_tests {
+    use super::*;
+
+    fn load() -> Option<Font> {
+        for p in [
+            "C:/Windows/Fonts/malgun.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ] {
+            if let Ok(d) = std::fs::read(p) {
+                if let Ok(f) = Font::from_bytes(d, 0) {
+                    return Some(f);
+                }
+            }
+        }
+        None
+    }
+
+    /// 코드 글 = `<0x` + 소문자 16진(앞 0 없음) + `>` — Sublime Text와 같은 꼴.
+    #[test]
+    fn label_is_lowercase_hex_without_padding() {
+        let mut b = [0u8; 12];
+        assert_eq!(invisible_code_label('\u{a0}', &mut b), "<0xa0>");
+        assert_eq!(invisible_code_label('\u{200b}', &mut b), "<0x200b>");
+        assert_eq!(invisible_code_label('\u{0}', &mut b), "<0x0>");
+        assert_eq!(invisible_code_label('\u{feff}', &mut b), "<0xfeff>");
+        assert_eq!(invisible_code_label('\u{10ffff}', &mut b), "<0x10ffff>");
+    }
+
+    /// 대상 = 줄바꿈 없는 공백 · 폭 없는 글자 · 제어 문자 · 다른 폭의 공백 / 아님 = 보통 공백 · 탭 · 줄바꿈 · 보이는 글자.
+    #[test]
+    fn which_chars_are_codes() {
+        for c in [
+            '\u{a0}', '\u{ad}', '\u{200b}', '\u{200d}', '\u{2028}', '\u{3000}', '\u{feff}',
+            '\u{1}', '\u{7f}', '\u{85}',
+        ] {
+            assert!(is_invisible_code(c), "{:x}", c as u32);
+        }
+        for c in [
+            ' ', '\t', '\n', '\r', 'a', '가', '\u{a1}', '-', '\u{2010}', '\u{3001}',
+        ] {
+            assert!(!is_invisible_code(c), "{:x}", c as u32);
+        }
+    }
+
+    /// 켜면 그 글자의 폭 = 코드 글의 폭(글자는 하나) · 끄면 종전 폭 · 접두 폭을 글자 하나씩 이어 재도 통째로 잰 값과 같다 ·
+    /// 스위치는 그리는 스레드의 것이라 되돌리면 흔적이 없다.
+    #[test]
+    fn width_follows_the_switch_and_composes() {
+        let Some(f) = load() else { return };
+        let off = f.measure("a\u{a0}b", 14.0);
+        let prev = set_invisible_codes(true);
+        assert!(!prev);
+        let on = f.measure("a\u{a0}b", 14.0);
+        let want = f.measure("a", 14.0) + f.measure("<0xa0>", 14.0) + f.measure("b", 14.0);
+        assert!((on - want).abs() < 0.01, "{on} vs {want}");
+        assert!(on > off + 1.0, "{on} vs {off}");
+        let mut acc = 0f32;
+        let mut buf = [0u8; 4];
+        for c in "a\u{a0}b".chars() {
+            acc += f.measure_from_styled(c.encode_utf8(&mut buf), 14.0, acc, false);
+        }
+        assert_eq!(acc.to_bits(), on.to_bits());
+        assert!(has_invisible_code("x\u{200b}"));
+        assert!(set_invisible_codes(false));
+        assert!(!has_invisible_code("x\u{200b}"));
+        assert_eq!(f.measure("a\u{a0}b", 14.0).to_bits(), off.to_bits());
+    }
+
+    /// 그리기 = 코드 글만큼 펜이 간다(측정과 같은 폭) · 켰을 때만 그 자리에 화소가 찍힌다.
+    #[test]
+    fn draw_advances_by_the_label_and_paints_it() {
+        let Some(f) = load() else { return };
+        let (w, h) = (200usize, 30usize);
+        let ink = |codes: bool| {
+            let mut px = vec![0xFFFF_FFFFu32; w * h];
+            let prev = set_invisible_codes(codes);
+            let adv = {
+                let mut s = Surface::new(&mut px, w, h);
+                f.draw_text_clipped(
+                    &mut s,
+                    2.0,
+                    20.0,
+                    14.0,
+                    Color(0),
+                    "\u{a0}",
+                    (0, 0, w as i32, h as i32),
+                )
+            };
+            let want = f.measure("\u{a0}", 14.0);
+            set_invisible_codes(prev);
+            assert!((adv - want).abs() < 0.01, "{adv} vs {want}");
+            px.iter().filter(|p| **p != 0xFFFF_FFFF).count()
+        };
+        assert_eq!(ink(false), 0);
+        assert!(ink(true) > 20);
     }
 }
