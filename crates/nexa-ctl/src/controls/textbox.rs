@@ -4,7 +4,10 @@
 
 use super::{image_fit_contain, Control, ControlBase};
 use crate::draw::{DrawCtx, FontSlot};
-use crate::edit::{CharSeq, EditCommand, EditKey, EditState, TextBuf};
+use crate::edit::{
+    CharSeq, DecoColor, DecoKind, DecoLayer, DecoStyle, Decorations, EditCommand, EditKey,
+    EditState, TextBuf,
+};
 use crate::event::{InputEvent, Key};
 use crate::geom::{Point, Rect};
 use crate::theme::{Color, IconImage, Theme};
@@ -602,6 +605,8 @@ pub struct TextBox {
     line_comment: Option<String>,
     /// 찾기 일치 구간(전부 · 호스트가 갱신) — 반투명 채움으로 표시(nexa-sql T-73 · 09-16).
     find_marks: Vec<(usize, usize)>,
+    /// ★ 장식 층(호스트 · 확장이 넣는 글자 범위 표시 · nexa-sql docs/131) — 편집을 따라 움직인다(변경 기록의 글자 좌표 · 페인트 전 sync).
+    decos: std::cell::RefCell<Decorations>,
     /// ★ 객체 링크 구간(호스트가 Ctrl을 누르는 동안 넣음 · nexa-sql T-256 09-29) — (시작, 끝, 카탈로그 확인됨) · 밑줄 스타일은
     ///   `link_style`(정상, 미확인) · `link_hot` = 커서 아래 하나(글자도 링크 색).
     link_marks: Vec<(usize, usize, bool)>,
@@ -1143,6 +1148,7 @@ impl TextBox {
             scroll_snap: false,
             line_comment: None,
             find_marks: Vec::new(),
+            decos: std::cell::RefCell::new(Decorations::default()),
             link_marks: Vec::new(),
             link_hot: None,
             link_style: (
@@ -1903,6 +1909,56 @@ impl TextBox {
     /// 줄 주석 접두(문법별 · `None` = 주석 토글 없음).
     pub fn set_line_comment(&mut self, prefix: Option<String>) {
         self.line_comment = prefix;
+    }
+
+    /// ★ 장식 층 `key`를 통째로 바꾼다(글자 범위 `[from, to)` · 빈 목록 = 층 삭제 · nexa-sql docs/131). 좌표는 본문의 지금 판 기준이고,
+    ///   그 뒤의 편집은 범위를 옮기거나(앞 · 뒤) 버린다(범위 안). 바뀌었으면 `true`(호스트가 다시 그린다).
+    pub fn set_decorations(
+        &mut self,
+        key: &str,
+        style: DecoStyle,
+        spans: Vec<(usize, usize)>,
+    ) -> bool {
+        self.decos.get_mut().set(self.edit.buf(), key, style, spans)
+    }
+
+    /// 열쇠가 `prefix`로 시작하는 장식 층을 전부 지운다(빈 접두 = 전부). 지운 것이 있으면 `true`.
+    pub fn clear_decorations(&mut self, prefix: &str) -> bool {
+        self.decos.get_mut().clear(prefix)
+    }
+
+    /// 장식 층들(본문의 지금 판에 맞춘 뒤의 사본 · 덤프 · 시험 · 호스트의 상한 계산).
+    #[must_use]
+    pub fn decorations(&self) -> Vec<DecoLayer> {
+        let mut d = self.decos.borrow_mut();
+        d.sync(self.edit.buf());
+        d.layers().to_vec()
+    }
+
+    /// 열쇠가 `prefix`로 시작하는 층들의 범위 수(확장 하나의 몫).
+    #[must_use]
+    pub fn decoration_count(&self, prefix: &str) -> usize {
+        let mut d = self.decos.borrow_mut();
+        d.sync(self.edit.buf());
+        d.span_count_of(prefix)
+    }
+
+    /// 장식 색 → 테마 색 · 채움 진하기.
+    fn deco_color(c: DecoColor, theme: &Theme) -> (Color, f32) {
+        match c {
+            DecoColor::Accent => (theme.accent, 0.28),
+            DecoColor::Warn => (theme.warn, 0.28),
+            DecoColor::Danger => (theme.danger, 0.28),
+            DecoColor::Ok => (theme.ok, 0.28),
+            DecoColor::Muted => (theme.text_dim, 0.22),
+            DecoColor::Comment => (theme.syn_comment, 0.28),
+            DecoColor::String => (theme.syn_string, 0.28),
+            DecoColor::Keyword => (theme.syn_keyword, 0.28),
+            DecoColor::Number => (theme.syn_number, 0.28),
+            DecoColor::Function => (theme.syn_function, 0.28),
+            DecoColor::Type => (theme.syn_datatype, 0.28),
+            DecoColor::Rgba(col, a) => (col, f32::from(a) / 255.0),
+        }
     }
 
     /// 찾기 일치 구간 전부(문자 인덱스 · 빈 목록 = 표시 없음).
@@ -4712,6 +4768,9 @@ impl TextBox {
             Vec::new()
         };
         // ★ 동일 출현 외곽선의 바늘: 주 선택(마지막 구간)의 글 — 한 줄 · 공백만이 아님 · 200자 이하.
+        // ★ 장식 층을 본문의 지금 판에 맞춘다(그 사이 편집만큼 범위를 옮긴다 · 장식이 없으면 비교 한 번).
+        self.decos.borrow_mut().sync(self.edit.buf());
+        let decos = self.decos.borrow();
         let needle: Option<Vec<char>> = if self.occurrence_hl && preedit_n == 0 {
             self.edit.selection().and_then(|(a, e)| {
                 if e - a > 200 {
@@ -5058,6 +5117,33 @@ impl TextBox {
                     }
                 }
             }
+            // ★ 장식 층의 채움 · 외곽선(선택 · 찾기 일치 아래 · 이 행과 겹치는 범위만 = 이분 탐색 · docs/131). 밑줄류는 글자 뒤에 그린다.
+            if !decos.is_empty() {
+                let (ls, le) = (*start_idx, *start_idx + line_len);
+                for l in decos.layers() {
+                    if !matches!(l.style.kind, DecoKind::Fill | DecoKind::Outline) {
+                        continue;
+                    }
+                    let (col, alpha) = Self::deco_color(l.style.color, theme);
+                    for (a, e) in Decorations::overlapping(l, ls, le) {
+                        let (s0, s1) = (a.max(ls) - ls, e.min(le) - ls);
+                        if s1 <= s0 {
+                            continue;
+                        }
+                        let x0 = (dx + w.get(s0).copied().unwrap_or(0)).max(vx0);
+                        let x1 = (dx + w.get(s1).copied().unwrap_or(0)).min(vx1);
+                        if let (true, Some(r)) =
+                            (x1 > x0, clipv(Rect::new(x0, y + 1, x1 - x0, lh - 2)))
+                        {
+                            if l.style.kind == DecoKind::Fill {
+                                ctx.fill_round_rect_alpha(r, self.s(2), col, alpha);
+                            } else {
+                                ctx.stroke_round_rect(r, self.s(2), col, 1.0);
+                            }
+                        }
+                    }
+                }
+            }
             // 찾기 일치 전부(반투명 채움 · 선택 아래 · 이 행과 겹치는 구간만 · T-73).
             if !self.find_marks.is_empty() {
                 let (ls, le) = (*start_idx, *start_idx + line_len);
@@ -5226,6 +5312,31 @@ impl TextBox {
                     let x0 = dx + w.get(i0).copied().unwrap_or(0);
                     let x1 = dx + w.get(i1).copied().unwrap_or(x0 + self.s(8));
                     self.draw_link_line(ctx, x0, x1, ty + th, st, col, &clipv);
+                }
+                // ★ 장식 층의 밑줄 · 물결(글자 위에 · 링크 밑줄과 같은 그리기 · docs/131).
+                if !decos.is_empty() {
+                    for l in decos.layers() {
+                        let line = match l.style.kind {
+                            DecoKind::Underline => LinkLine::Solid,
+                            DecoKind::Squiggly => LinkLine::Wavy,
+                            DecoKind::Fill | DecoKind::Outline => continue,
+                        };
+                        let (col, _) = Self::deco_color(l.style.color, theme);
+                        let st = LinkStyle {
+                            color: None,
+                            width: 1,
+                            line,
+                        };
+                        for (a, e) in Decorations::overlapping(l, ls, le) {
+                            let (i0, i1) = (a.max(ls) - ls, e.min(le) - ls);
+                            if i1 <= i0 {
+                                continue;
+                            }
+                            let x0 = dx + w.get(i0).copied().unwrap_or(0);
+                            let x1 = dx + w.get(i1).copied().unwrap_or(x0 + self.s(8));
+                            self.draw_link_line(ctx, x0, x1, ty + th, st, col, &clipv);
+                        }
+                    }
                 }
             }
             // 공백 표시(·/→/¶ · 선택 안 또는 전체 · 반투명 = 배경과 섞은 색).
@@ -6869,6 +6980,44 @@ mod tests {
             "선택은 전부 · 캐럿은 끝"
         );
         assert!(t.copy_selection().is_some_and(|s| s == "a\nb\nc\n"));
+    }
+
+    /// ★ 장식 층(nexa-sql docs/131): 같은 값이면 false · 편집을 따라 움직이고 범위 안을 고치면 사라진다 · 접두로 지운다 · 그려도 터지지 않는다.
+    #[test]
+    fn decorations_follow_edits_and_paint() {
+        let mut t = TextBox::new("")
+            .with_multiline()
+            .with_text("ab TODO cd\nef TODO gh");
+        let mut inv = Invalidations::default();
+        t.set_bounds(Rect::new(0, 0, 300, 80), &mut inv);
+        let fill = DecoStyle {
+            kind: DecoKind::Fill,
+            color: DecoColor::Warn,
+        };
+        let wavy = DecoStyle {
+            kind: DecoKind::Squiggly,
+            color: DecoColor::Danger,
+        };
+        assert!(t.set_decorations("x:todo", fill, vec![(3, 7), (14, 18)]));
+        assert!(!t.set_decorations("x:todo", fill, vec![(3, 7), (14, 18)]));
+        assert!(t.set_decorations("x:lint", wavy, vec![(0, 2)]));
+        assert_eq!(t.decoration_count("x:"), 3);
+        // 앞에 두 글자 = 전부 두 칸 밀린다(첫 줄 앞 삽입 = `x:lint`의 시작 경계 = 범위 밖).
+        t.replace_range(0, 0, "--", &mut inv);
+        let l = t.decorations();
+        assert_eq!(l[0].spans, vec![(5, 9), (16, 20)]);
+        assert_eq!(l[1].spans, vec![(2, 4)]);
+        // 첫 TODO 안을 고치면 그 범위만 사라진다.
+        t.replace_range(6, 7, "0", &mut inv);
+        assert_eq!(t.decorations()[0].spans, vec![(16, 20)]);
+        let mut rec = TextRec(Vec::new());
+        t.paint(&mut rec, &crate::theme::Theme::dark());
+        t.paint(&mut rec, &crate::theme::Theme::light());
+        assert!(t.clear_decorations("x:lint"));
+        assert_eq!(t.decorations().len(), 1);
+        // 본문을 통째로 바꾸면 전부 사라진다.
+        t.set_text("new");
+        assert!(t.decorations().is_empty());
     }
 
     #[test]

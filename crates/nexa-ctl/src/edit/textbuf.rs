@@ -32,6 +32,10 @@ pub struct LineChange {
     pub first: usize,
     pub removed: usize,
     pub inserted: usize,
+    /// 같은 변경의 **글자 좌표**(nexa-sql docs/131 · 장식 범위가 편집을 따라가는 데 쓴다): `at`에서 `del` 글자를 지우고 `ins` 글자를 넣었다.
+    pub at: usize,
+    pub del: usize,
+    pub ins: usize,
 }
 
 /// 변경 기록 보관 상한 — 넘으면 앞에서 버린다(그만큼 뒤처진 소비자는 전체를 다시 만든다).
@@ -745,6 +749,9 @@ impl TextBuf {
             first: l0,
             removed: l1 - l0 + 1,
             inserted: ins_nl + 1,
+            at: pos,
+            del: end - pos,
+            ins: ins_chars,
         });
         removed
     }
@@ -1076,17 +1083,26 @@ mod tests {
                 LineChange {
                     first: 1,
                     removed: 1,
-                    inserted: 1
+                    inserted: 1,
+                    at: 2,
+                    del: 0,
+                    ins: 1
                 },
                 LineChange {
                     first: 1,
                     removed: 1,
-                    inserted: 3
+                    inserted: 3,
+                    at: 3,
+                    del: 0,
+                    ins: 3
                 },
                 LineChange {
                     first: 0,
                     removed: 3,
-                    inserted: 1
+                    inserted: 1,
+                    at: 0,
+                    del: 5,
+                    ins: 0
                 },
             ]
         );

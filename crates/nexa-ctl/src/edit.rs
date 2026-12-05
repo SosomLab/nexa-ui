@@ -7,8 +7,12 @@
 //!
 //! 원본에서 뺀 것: paint 캐시 기반 클릭 히트테스트(위젯이 폰트 실측으로 대체) · 드래그 선택.
 
+mod deco;
 mod ops;
 mod textbuf;
+pub use deco::{
+    DecoColor, DecoKind, DecoLayer, DecoStyle, Decorations, DECO_LAYERS_MAX, DECO_SPANS_MAX,
+};
 pub use ops::EditCommand;
 pub use textbuf::{CharSeq, Hash64, LineChange, TextBuf};
 
