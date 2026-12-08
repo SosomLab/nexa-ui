@@ -497,6 +497,8 @@ impl EditState {
 
     /// 블록 주석 토글: 영역마다(캐럿만이면 그 줄의 본문) 앞뒤 공백을 뺀 내용이 `open … close`로 감싸져 있으면 벗기고, 아니면
     /// `open ` + 내용 + ` close`로 감싼다. 영역이 여럿이면 각각.
+    /// ★ 틀 꼴(nexa-sql 사용자 12-08): 선택이 **빈 줄에서 시작해 빈 줄에서 끝나면** 표식을 내용에 붙이지 않고 그 두 빈 줄에
+    /// 홀로 둔다(`/*` ⏎ 내용 ⏎ `*/`) — 벗길 때도 홀로 선 표식은 표식만 지워 빈 줄이 그대로 돌아온다(왕복 = 원문).
     fn toggle_block_comment(&mut self, open: &str, close: &str) -> bool {
         let o: Vec<char> = open.chars().collect();
         let c: Vec<char> = close.chars().collect();
@@ -504,6 +506,20 @@ impl EditState {
             return false;
         }
         let ws = |ch: Option<char>| matches!(ch, Some(' ') | Some('\t') | Some('\n') | Some('\r'));
+        // 줄의 [시작, 끝) — 끝 = 줄바꿈 앞.
+        let line_span = |buf: &TextBuf, p: usize| -> (usize, usize) {
+            let line = buf.line_of(p);
+            let ls = buf.line_start(line);
+            let le = if line + 1 < buf.line_count() {
+                buf.line_start(line + 1) - 1
+            } else {
+                buf.len()
+            };
+            (ls, le)
+        };
+        let blank = |buf: &TextBuf, from: usize, to: usize| -> bool {
+            (from..to).all(|i| matches!(buf.get(i), Some(' ') | Some('\t') | Some('\r')))
+        };
         let mut pieces = Vec::new();
         // 단일 선택이면 토글 뒤 선택을 감싼/벗긴 범위로 맞춘다(다음 토글이 되돌리게 · Sublime).
         let regions = self.regions();
@@ -522,6 +538,12 @@ impl EditState {
             } else {
                 (a, b)
             };
+            // 틀 꼴 후보: 선택의 두 끝이 서로 다른 **빈 줄** 위에 있다.
+            let frame = a != b && {
+                let (as_, ae) = line_span(&self.buf, a);
+                let (bs, be) = line_span(&self.buf, b);
+                as_ != bs && blank(&self.buf, as_, ae) && blank(&self.buf, bs, be)
+            };
             // 앞뒤 공백은 밖에 둔다.
             while s < e && ws(self.buf.get(s)) {
                 s += 1;
@@ -536,13 +558,21 @@ impl EditState {
                 && self.buf.starts_with_at(s, &o)
                 && self.buf.starts_with_at(e - c.len(), &c);
             if wrapped {
+                // 홀로 선 표식(틀 꼴): 여는 표식 앞이 그 줄의 공백뿐이고 바로 뒤가 줄 끝 · 닫는 표식도 같다 → 표식만 지운다.
+                let (os, oe) = line_span(&self.buf, s);
+                let (cs, cend) = line_span(&self.buf, e - c.len());
+                let alone = os != cs
+                    && blank(&self.buf, os, s)
+                    && blank(&self.buf, s + o.len(), oe)
+                    && blank(&self.buf, cs, e - c.len())
+                    && blank(&self.buf, e, cend);
                 let mut del_o = o.len();
-                if ws(self.buf.get(s + del_o)) && s + del_o < e - c.len() {
+                if !alone && ws(self.buf.get(s + del_o)) && s + del_o < e - c.len() {
                     del_o += 1;
                 }
                 let mut ce = e - c.len();
                 let mut del_c = c.len();
-                if ce > s + del_o && ws(self.buf.get(ce - 1)) {
+                if !alone && ce > s + del_o && ws(self.buf.get(ce - 1)) {
                     ce -= 1;
                     del_c += 1;
                 }
@@ -558,6 +588,20 @@ impl EditState {
                 });
                 if regions.len() == 1 && a != b {
                     resel = Some((s, e - del_o - del_c));
+                }
+            } else if frame {
+                pieces.push(Piece {
+                    pos: a,
+                    del: 0,
+                    ins: o.clone(),
+                });
+                pieces.push(Piece {
+                    pos: b,
+                    del: 0,
+                    ins: c.clone(),
+                });
+                if regions.len() == 1 {
+                    resel = Some((a, b + o.len() + c.len()));
                 }
             } else {
                 let mut ins_o = o.clone();
@@ -918,6 +962,52 @@ mod tests {
         e.set_selection(2, 5);
         assert!(!run(&mut e, EditCommand::ToggleBlockComment));
         assert_eq!(e.text(), "a\n   \nb");
+    }
+
+    /// 틀 꼴(nexa-sql 사용자 12-08 캡처): 빈 줄에서 시작해 빈 줄에서 끝나는 선택 = 표식을 두 빈 줄에 홀로 · 왕복 = 원문 ·
+    /// 한쪽만 빈 줄이면 종전 꼴 · 들여쓴 빈 줄 · 직접 친 홀로 선 표식도 표식만 벗긴다.
+    #[test]
+    fn toggle_block_comment_frames_blank_edge_lines() {
+        let src = "x\n\nA B\nA B\nA B\n\ny";
+        let mut e = EditState::with_text(src, false);
+        // 2번째 줄(빈 줄) 시작 ~ 6번째 줄(빈 줄) 시작.
+        e.set_selection(2, 15);
+        assert!(run(&mut e, EditCommand::ToggleBlockComment));
+        assert_eq!(e.text(), "x\n/*\nA B\nA B\nA B\n*/\ny");
+        assert_eq!(e.selection(), Some((2, 19)));
+        for _ in 0..2 {
+            assert!(run(&mut e, EditCommand::ToggleBlockComment));
+            assert_eq!(e.text(), src, "왕복 = 원문(빈 줄 그대로)");
+            assert_eq!(e.selection(), Some((2, 15)));
+            assert!(run(&mut e, EditCommand::ToggleBlockComment));
+            assert_eq!(e.text(), "x\n/*\nA B\nA B\nA B\n*/\ny");
+        }
+        // 끝만 빈 줄(시작은 내용 줄) = 종전 꼴.
+        let mut e = EditState::with_text("A\nB\n\n", false);
+        e.set_selection(0, 4);
+        assert!(run(&mut e, EditCommand::ToggleBlockComment));
+        assert_eq!(e.text(), "/* A\nB */\n\n");
+        // 시작만 빈 줄 = 종전 꼴.
+        let mut e = EditState::with_text("\nA\nB", false);
+        e.set_selection(0, 4);
+        assert!(run(&mut e, EditCommand::ToggleBlockComment));
+        assert_eq!(e.text(), "\n/* A\nB */");
+        // 들여쓴 빈 줄: 표식은 선택 끝점 자리에.
+        let mut e = EditState::with_text("  \n  A\n  \n", false);
+        e.set_selection(2, 9);
+        assert!(run(&mut e, EditCommand::ToggleBlockComment));
+        assert_eq!(e.text(), "  /*\n  A\n  */\n");
+        assert!(run(&mut e, EditCommand::ToggleBlockComment));
+        assert_eq!(e.text(), "  \n  A\n  \n");
+        // 빈 줄 둘 사이에 내용이 없으면 아무것도 안 함.
+        let mut e = EditState::with_text("\n\n\n", false);
+        e.set_selection(0, 2);
+        assert!(!run(&mut e, EditCommand::ToggleBlockComment));
+        // 내용에 붙은 표식(종전 꼴)은 종전대로 공백 하나까지 벗긴다.
+        let mut e = EditState::with_text("/* A\nB */", false);
+        e.set_selection(0, 9);
+        assert!(run(&mut e, EditCommand::ToggleBlockComment));
+        assert_eq!(e.text(), "A\nB");
     }
 
     /// 블록 주석(nexa-sql 09-24 `Ctrl+Shift+/`): 선택 = 감싸기 → 다시 = 벗기기 · 캐럿만 = 그 줄 본문 · 앞뒤 공백은 밖.
