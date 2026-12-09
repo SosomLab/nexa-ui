@@ -689,6 +689,8 @@ pub struct TextBox {
     /// ★ 긴 줄의 접두 폭 캐시(nexa-sql T-182 · 11-29 실측: 줄바꿈 없는 1 MB 한 줄 = 다시 그릴 때마다 0.23초 — 캐럿 줄과 그 줄
     /// 그리기가 페인트마다 줄 전체의 글자 폭을 다시 쟀다). 열쇠가 같으면 다시 재지 않는다 · 긴 줄([`LONG_LINE`] 이상)만 · 몇 개만 둔다.
     long_w: std::cell::RefCell<Vec<(LongKey, Rc<Vec<i32>>)>>,
+    /// 긴 줄을 보이는 구간만 그린다(늘 켬 · 시험이 끈 것과 대조한다).
+    long_window: bool,
     /// ★ 세로 이동의 **목표 x**(Sublime `xpos` · nexa-sql 사용자 09-19): ↑/↓를 연달아 누르는 동안 처음 출발한 시각 열을
     /// 기억해, 빈 줄·짧은 줄을 지나도 긴 줄에서 다시 그 열로 돌아온다. 다른 캐럿 이동·편집이면 비운다.
     goal_x: Option<i32>,
@@ -1074,9 +1076,12 @@ type LongKey = (u64, usize, usize, i32, u64);
 struct MlLine {
     /// 줄 상단 y.
     top: i32,
-    /// 이 줄 첫 글자의 **버퍼 char 인덱스**.
+    /// `xs[0]`이 가리키는 글자의 **버퍼 char 인덱스** — 보통 이 줄(행)의 첫 글자 · 긴 줄([`LONG_LINE`])은 보이는 구간의 첫 글자.
     start_idx: usize,
-    /// 글자 경계 절대 x(len = 줄 글자수 + 1).
+    /// 이 줄(행)의 첫 글자 인덱스(긴 줄에서도 줄의 진짜 시작 — 줄을 찾는 열쇠).
+    row_start: usize,
+    /// 글자 경계 절대 x(len = 글자수 + 1) — 긴 줄은 보이는 구간(± 화면 한 폭)만 둔다(화면 밖 글자의 좌표는 쓰이지 않는다 ·
+    /// 32 MB 한 줄이면 줄 전체 좌표가 128 MB였다 · nexa-sql T-555).
     xs: Vec<i32>,
 }
 
@@ -1197,6 +1202,7 @@ impl TextBox {
             line_lay: std::cell::RefCell::new(Vec::new()),
             lay_rev: std::cell::Cell::new(u64::MAX),
             long_w: std::cell::RefCell::new(Vec::new()),
+            long_window: true,
             goal_x: None,
             hangul: crate::hangul::Composer::new(),
             ime_late: None,
@@ -2001,7 +2007,7 @@ impl TextBox {
         let first = lay.first()?;
         let last = lay.last()?;
         Some((
-            first.start_idx,
+            first.row_start,
             last.start_idx + last.xs.len().saturating_sub(1),
         ))
     }
@@ -3335,7 +3341,9 @@ impl TextBox {
     /// 줄(첫 글자 인덱스 `start`)에서 목표 x에 가장 가까운 글자 경계 인덱스 — 배치가 없으면 None.
     fn idx_at_x_in_line(&self, start: usize, x: i32) -> Option<usize> {
         let lay = self.line_lay.borrow();
-        let line = lay.iter().find(|l| l.start_idx == start)?;
+        let line = lay.iter().find(|l| l.row_start == start)?;
+        // 긴 줄은 보이는 구간만 좌표가 있다 → 구간 안에서 가장 가까운 경계(구간의 첫 글자가 줄에서 몇 번째인지 더한다).
+        let start = line.start_idx;
         let mut best = 0usize;
         let mut best_d = i32::MAX;
         for (i, cx) in line.xs.iter().enumerate() {
@@ -5081,6 +5089,48 @@ impl TextBox {
             }
             let view = clipv(Rect::new(tx, y, avail, lh)).unwrap_or(Rect::new(tx, y, avail, 0));
             let w = self.prefix_widths(ctx, line_str, *start_idx, font_key, preedit_n == 0);
+            // ★ 긴 줄은 **보이는 구간만** 그린다(nexa-sql T-555 1단계): 화면에 걸치는 글자 구간(± 화면 한 폭)을 접두 폭에서 이분 탐색으로
+            //   찾아, 아래의 모든 계산(선택 · 찾기 · 장식 · 글자/색 배열 · 그리기 글 · 클릭용 좌표)이 그 구간을 "한 줄"로 보게 한다 —
+            //   종전엔 줄 전체에 비례하는 배열을 페인트마다 만들었다(글자당 ≈13바이트 · 32 MB 한 줄 = 4억 바이트대). 폭 값은 줄 시작
+            //   기준 그대로 잘라 쓰므로 x는 달라지지 않는다. 줄의 진짜 시작은 `row_start`에 남긴다(줄 찾기 · 세로 이동).
+            let row_start = *start_idx;
+            let win: Option<(usize, usize)> =
+                (self.long_window && line_str.len() >= LONG_LINE && w.len() == line_len + 1)
+                    .then(|| {
+                        let (lo, hi) = (vx0 - dx - avail, vx1 - dx + avail);
+                        let c0 = w
+                            .partition_point(|&x| x < lo)
+                            .saturating_sub(1)
+                            .min(line_len);
+                        let c1 = w.partition_point(|&x| x <= hi).min(line_len).max(c0);
+                        (c0, c1)
+                    })
+                    .filter(|&(c0, c1)| c0 > 0 || c1 < line_len);
+            let win_start;
+            let (start_idx, line_str, line_len, w): (&usize, &str, usize, Rc<Vec<i32>>) = match win
+            {
+                Some((c0, c1)) => {
+                    let (b0, b1) = if line_str.is_ascii() {
+                        (c0, c1)
+                    } else {
+                        let at = |c: usize| {
+                            line_str
+                                .char_indices()
+                                .nth(c)
+                                .map_or(line_str.len(), |(i, _)| i)
+                        };
+                        (at(c0), at(c1))
+                    };
+                    win_start = row_start + c0;
+                    (
+                        &win_start,
+                        &line_str[b0..b1],
+                        c1 - c0,
+                        Rc::new(w[c0..=c1].to_vec()),
+                    )
+                }
+                None => (start_idx, line_str, line_len, w),
+            };
             // 선택 반전(줄 범위와 겹치는 부분만 · 뷰포트로 클립 · 텍스트 아래 먼저 · 구간마다).
             for (a, e) in sels.iter().copied() {
                 let (ls, le) = (*start_idx, *start_idx + line_len);
@@ -5444,6 +5494,7 @@ impl TextBox {
             lay.push(MlLine {
                 top: y,
                 start_idx: *start_idx,
+                row_start,
                 xs: w.iter().map(|px| dx + px).collect(),
             });
         }
@@ -8490,6 +8541,70 @@ mod long_line_tests {
     use super::*;
     use crate::controls::ProbeCtx;
 
+    /// 긴 줄을 보이는 구간만 그려도(T-555) 클릭 → 글자 · 캐럿 x · 세로 이동이 줄 전체로 그린 것과 같다 — 가로로 여러 자리에 옮겨 가며 대조.
+    #[test]
+    fn long_line_window_matches_full_layout() {
+        let theme = crate::theme::Theme::dark();
+        let mut inv = Invalidations::default();
+        let mk = |window: bool| {
+            let mut t = TextBox::new("").with_multiline();
+            t.long_window = window;
+            let mut inv = Invalidations::default();
+            t.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+            // 한글이 섞인 긴 줄(바이트 ≠ 글자) + 짧은 줄.
+            let long: String = "ab 가나 cd,".repeat(LONG_LINE / 4);
+            t.set_text(&format!("short\n{long}\ntail"));
+            t
+        };
+        let (mut a, mut b) = (mk(true), mk(false));
+        let n = a.text().lines().nth(1).map_or(0, |l| l.chars().count());
+        for hs in [0, 37, 4_000, 31_111, 1_000_000_000] {
+            for t in [&mut a, &mut b] {
+                t.mhscroll.set(hs);
+                t.paint(&mut ProbeCtx, &theme);
+            }
+            // 가로 스크롤은 페인트가 범위 안으로 맞춘다 — 둘이 같은 값이어야 한다.
+            assert_eq!(a.mhscroll.get(), b.mhscroll.get());
+            let (la, lb) = (a.line_lay.borrow().clone(), b.line_lay.borrow().clone());
+            assert_eq!(la.len(), lb.len());
+            // 짧은 줄은 그대로 · 긴 줄은 구간만(끝까지 스크롤하지 않았으면 더 짧다).
+            assert_eq!(
+                (la[0].start_idx, la[0].xs.clone()),
+                (lb[0].start_idx, lb[0].xs.clone())
+            );
+            assert_eq!(la[1].row_start, lb[1].start_idx);
+            assert!(la[1].xs.len() <= lb[1].xs.len() && lb[1].xs.len() == n + 1);
+            let off = la[1].start_idx - la[1].row_start;
+            assert_eq!(la[1].xs[..], lb[1].xs[off..off + la[1].xs.len()]);
+            // 화면 안 어디를 눌러도 같은 글자 · 같은 캐럿 x.
+            let y = la[1].top + 2;
+            for x in (0..400).step_by(7) {
+                let (ia, ib) = (a.ml_caret_at(x, y), b.ml_caret_at(x, y));
+                assert_eq!(ia, ib, "hs={hs} x={x}");
+                assert_eq!(a.caret_x_of(ia), b.caret_x_of(ib));
+                assert_eq!(
+                    a.idx_at_x_in_line(la[1].row_start, x),
+                    b.idx_at_x_in_line(lb[1].start_idx, x)
+                );
+            }
+        }
+        // 구간 밖 글자의 좌표는 없다(None) — 패닉하지 않는다.
+        a.mhscroll.set(0);
+        a.paint(&mut ProbeCtx, &theme);
+        let row = a.line_lay.borrow()[1].row_start;
+        assert_eq!(a.caret_x_of(row + n), None);
+        assert!(a.caret_x_of(row + 1).is_some());
+        // 긴 줄에 캐럿 · 선택 · 입력이 있어도 그린다(가운데 · 끝).
+        a.set_focused(true);
+        for at in [row + n / 2, row + n] {
+            a.edit.set_caret(at, false);
+            a.edit.set_caret(at.saturating_sub(3000), true);
+            a.paint(&mut ProbeCtx, &theme);
+            a.on_event(&InputEvent::Char { c: 'x', now_ms: 0 }, &mut inv);
+            a.paint(&mut ProbeCtx, &theme);
+        }
+    }
+
     /// 긴 줄의 접두 폭은 캐시에서 온다 — 값은 새로 잰 것과 같고, 글이 바뀌면 다시 잰다(nexa-sql T-182).
     #[test]
     fn long_line_prefix_widths_are_cached_and_follow_edits() {
@@ -8508,9 +8623,20 @@ mod long_line_tests {
         let mut fresh = Vec::new();
         DrawCtx::text_prefix_widths(&mut ProbeCtx, &long, &mut fresh);
         assert_eq!(*cached, fresh);
-        // 화면 좌표 캐시도 같은 폭에서 나온다.
+        // 화면 좌표는 보이는 구간(± 화면 한 폭)만 — 줄 전체가 아니다 · 값은 같은 폭에서 나온다(구간 첫 글자 기준으로 대조).
         let lay = t.line_lay.borrow();
-        assert_eq!(lay[0].xs.len(), fresh.len());
+        assert!(
+            lay[0].xs.len() < fresh.len(),
+            "{} < {}",
+            lay[0].xs.len(),
+            fresh.len()
+        );
+        assert_eq!(lay[0].row_start, 0);
+        let off = lay[0].start_idx - lay[0].row_start;
+        let x0 = lay[0].xs[0] - fresh[off];
+        for (i, x) in lay[0].xs.iter().enumerate() {
+            assert_eq!(*x, x0 + fresh[off + i]);
+        }
         drop(lay);
         // 글을 고치면 열쇠(편집 판 · 길이)가 달라져 새로 잰다.
         t.set_focused(true);
