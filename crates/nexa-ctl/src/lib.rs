@@ -34,6 +34,7 @@ pub mod diff;
 pub mod draw;
 pub mod edit;
 pub mod event;
+pub mod focus;
 pub mod geom;
 pub mod gridedit;
 pub mod hangul;
