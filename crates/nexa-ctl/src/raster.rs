@@ -646,11 +646,35 @@ impl DrawCtx for RasterCtx<'_, '_, '_> {
         if core::ptr::eq(self.font, self.fonts.base) || text.chars().all(|c| self.font.has_glyph(c))
         {
             // 빠른 경로 — measure()와 같은 문자 순서의 f32 누적 · 접두사마다 ceil.
+            // ★ 같은 글자의 전진 폭은 한 번만 잰다(nexa-sql T-555 · 32 MB 한 줄 = 글자마다 cmap 조회 + 전진 폭 계산을 3천만 번 하던 것):
+            //   탭이 아닌 글자의 폭은 펜 자리(`sum`)와 무관하다(`measure_from_styled`가 탭에만 자리를 쓴다) → 이 호출 안에서만 외워 둔다
+            //   (ASCII = 배열 · 그 밖 = 맵 · 글꼴 · 크기 · 굵기가 호출 동안 고정). 더하는 값과 순서가 같아 결과는 비트 동일.
+            let bold = self.cur.bold;
+            let mut ascii = [f32::NAN; 128];
+            let mut other: Option<std::collections::HashMap<char, f32>> = None;
             let mut sum = 0f32;
             for c in text.chars() {
-                sum +=
+                let adv = if c == '\t' {
                     self.font
-                        .measure_from_styled(c.encode_utf8(&mut buf), own, sum, self.cur.bold);
+                        .measure_from_styled(c.encode_utf8(&mut buf), own, sum, bold)
+                } else if (c as u32) < 128 {
+                    let slot = &mut ascii[c as usize];
+                    if slot.is_nan() {
+                        *slot =
+                            self.font
+                                .measure_from_styled(c.encode_utf8(&mut buf), own, 0.0, bold);
+                    }
+                    *slot
+                } else {
+                    let font = self.font;
+                    *other
+                        .get_or_insert_with(std::collections::HashMap::new)
+                        .entry(c)
+                        .or_insert_with(|| {
+                            font.measure_from_styled(c.encode_utf8(&mut buf), own, 0.0, bold)
+                        })
+                };
+                sum += adv;
                 out.push(sum.ceil() as i32);
             }
             return;
@@ -1439,6 +1463,45 @@ mod clip_tests {
             let (x, y) = ((i % w) as i32, (i / w) as i32);
             if !(x >= clip.x && x < clip.right() && y >= clip.y && y < clip.bottom()) {
                 *px = BG;
+            }
+        }
+    }
+
+    /// 접두 폭은 접두사마다 `text_width`와 같다(전진 폭을 외워 쓰는 빠른 경로 포함 · 탭 · 한글 폴백 · 되풀이 글자 · 굵게) —
+    /// 시스템 글꼴이 없으면 건너뜀(nexa-sql T-555).
+    #[test]
+    fn prefix_widths_equal_text_width_of_every_prefix() {
+        let texts = [
+            "SELECT a,\tb FROM t WHERE x = 'aaa'\t-- 주석 가나다 aaa",
+            "{\"k\":\"v\",\"한글\":[1,2,3],\"k\":\"v\"}\t\t끝",
+            "",
+            "\t",
+        ];
+        for loaded in [nexa_font::ui_font(None), nexa_font::mono_font(None)]
+            .into_iter()
+            .flatten()
+        {
+            let mut buf = vec![BG; 16];
+            let mut s = Surface::new(&mut buf, 4, 4);
+            let mut ctx = RasterCtx::new(&mut s, &loaded.font, 1.0);
+            for bold in [false, true] {
+                ctx.select_font_styled(FontSlot::Base, bold, false);
+                for text in texts {
+                    let mut w = Vec::new();
+                    ctx.text_prefix_widths(text, &mut w);
+                    assert_eq!(w.len(), text.chars().count() + 1);
+                    let ends = text
+                        .char_indices()
+                        .map(|(i, _)| i)
+                        .chain(std::iter::once(text.len()));
+                    for (k, b) in ends.enumerate() {
+                        assert_eq!(
+                            w[k],
+                            ctx.text_width(&text[..b]),
+                            "bold={bold} {text:?} k={k}"
+                        );
+                    }
+                }
             }
         }
     }
