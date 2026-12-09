@@ -5101,10 +5101,15 @@ impl TextBox {
                 (self.long_window && long_row && w.len() == line_len + 1)
                     .then(|| {
                         let (lo, hi) = (vx0 - dx - avail, vx1 - dx + avail);
-                        let c0 = w
+                        // 구간 시작은 **고정 눈금**(4096글자마다)으로 내린다 — 그리기는 구간 첫 글자의 정수 x에서 글자 폭을 다시 더해 가므로
+                        //   (줄 시작부터 더한 것과 소수점 아래가 다를 수 있다 = 1 px 미만) 시작이 스크롤마다 바뀌면 글자가 미세하게 떨린다.
+                        //   눈금에 묶으면 가로로 스크롤해도 같은 눈금 안에서는 글자 자리가 그대로다. 앞쪽 4096글자 안은 줄 시작 = 종전과 같다.
+                        let c0 = (w
                             .partition_point(|&x| x < lo)
                             .saturating_sub(1)
-                            .min(line_len);
+                            .min(line_len)
+                            / LONG_LINE)
+                            * LONG_LINE;
                         let c1 = w.partition_point(|&x| x <= hi).min(line_len).max(c0);
                         (c0, c1)
                     })
