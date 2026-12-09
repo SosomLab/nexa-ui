@@ -3240,6 +3240,14 @@ impl TextBox {
                         *seen = true;
                     }
                     w
+                } else if row.len() >= LONG_LINE && !nexa_gfx::text::text_shaping() {
+                    // 긴 줄의 폭 = 접두 폭 표의 마지막 값 — 그리기가 곧 같은 표를 쓰므로(열쇠가 같다) 줄 전체를 두 번 재지 않는다
+                    //   (종전엔 여기서 `text_width`로 한 번 · 그리기에서 접두 폭으로 또 한 번 = 32 MB 한 줄이면 측정이 두 배 ·
+                    //   nexa-sql T-555). 값은 `text_width`와 같다(접두 폭의 불변식 · 셰이핑을 켠 경우만 다를 수 있어 종전 길).
+                    self.prefix_widths(ctx, &row, buf.line_start(li), font_key, true)
+                        .last()
+                        .copied()
+                        .unwrap_or(0)
                 } else {
                     ctx.text_width(&row)
                 };
