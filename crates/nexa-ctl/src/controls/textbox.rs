@@ -3112,6 +3112,10 @@ impl TextBox {
         ctx.text_prefix_widths(line, &mut w);
         let w = Rc::new(w);
         let mut c = self.long_w.borrow_mut();
+        // 지난 편집 판의 것은 다시 쓰이지 않는다(열쇠에 편집 판이 든다) → 버린다. 남겨 두면 긴 줄을 한 글자 고칠 때마다 줄 전체 폭 표가
+        //   하나씩(글자당 4바이트) 여덟 개까지 쌓였다(32 MB 한 줄 = 최대 1 GB · nexa-sql T-555 12-10).
+        let rev = key.0;
+        c.retain(|(k, _)| k.0 == rev);
         if c.len() >= 8 {
             c.remove(0);
         }
@@ -3989,6 +3993,7 @@ impl TextBox {
         self.edit.set_buf(p.buf);
         self.vscroll.set(0);
         self.mhscroll.set(0);
+        self.long_w.borrow_mut().clear();
     }
 
     /// 바뀜 표시(저장본과 다름) 켜기/끄기 — 호스트가 비교해서 넣는다.
@@ -4185,6 +4190,7 @@ impl TextBox {
         *self.minimap_cache.borrow_mut() = None;
         *self.line_lay.borrow_mut() = Vec::new();
         *self.caret_xs.borrow_mut() = Vec::new();
+        self.long_w.borrow_mut().clear();
     }
 
     /// **여러 곳 바꾸기**(모두 바꾸기 · 서식 정리의 최소 편집) — 되돌리기 **한 단계** · 본문을 한 번만 훑는다.
@@ -8512,6 +8518,18 @@ mod long_line_tests {
         t.paint(&mut ProbeCtx, &theme);
         let n = t.text().lines().next().map_or(0, |l| l.chars().count());
         assert!(t.long_w.borrow().iter().any(|(_, w)| w.len() == n + 1));
+        // 지난 편집 판의 폭 표는 남지 않는다(고칠 때마다 쌓이지 않는다) · 여러 번 고쳐도 하나.
+        assert_eq!(t.long_w.borrow().len(), 1);
+        for _ in 0..3 {
+            t.on_event(&InputEvent::Char { c: 'y', now_ms: 0 }, &mut inv);
+            t.paint(&mut ProbeCtx, &theme);
+        }
+        assert_eq!(t.long_w.borrow().len(), 1);
+        // 캐시 회수 = 긴 줄 폭 표도 놓는다(다음 페인트에서 다시 만든다).
+        t.release_caches();
+        assert!(t.long_w.borrow().is_empty());
+        t.paint(&mut ProbeCtx, &theme);
+        assert_eq!(t.long_w.borrow().len(), 1);
         // 통째로 갈아 끼우면 캐시를 비운다.
         t.set_text("x");
         assert!(t.long_w.borrow().is_empty());
