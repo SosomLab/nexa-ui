@@ -5094,8 +5094,11 @@ impl TextBox {
             //   종전엔 줄 전체에 비례하는 배열을 페인트마다 만들었다(글자당 ≈13바이트 · 32 MB 한 줄 = 4억 바이트대). 폭 값은 줄 시작
             //   기준 그대로 잘라 쓰므로 x는 달라지지 않는다. 줄의 진짜 시작은 `row_start`에 남긴다(줄 찾기 · 세로 이동).
             let row_start = *start_idx;
+            // 긴 줄인지는 **줄 전체 길이**로 정한다 — 아래에서 구간으로 바꾼 뒤의 길이로 보면 구간이 짧아 구문 강조가 되살아난다
+            //   (구간 첫머리의 문자열 · 주석 상태를 모른 채 칠해 색이 틀린다 · 12-10 화소 대조에서 발견).
+            let long_row = line_str.len() >= LONG_LINE;
             let win: Option<(usize, usize)> =
-                (self.long_window && line_str.len() >= LONG_LINE && w.len() == line_len + 1)
+                (self.long_window && long_row && w.len() == line_len + 1)
                     .then(|| {
                         let (lo, hi) = (vx0 - dx - avail, vx1 - dx + avail);
                         let c0 = w
@@ -5255,10 +5258,7 @@ impl TextBox {
                 let lchars: Vec<char> = line_str.chars().collect();
                 let mut colors: Vec<Color> = vec![theme.text; lchars.len()];
                 // 긴 줄은 강조하지 않는다(줄 전체 토큰화가 페인트마다 돈다 · [`LONG_LINE`]).
-                let hl = self
-                    .highlighter
-                    .as_ref()
-                    .filter(|_| line_str.len() < LONG_LINE);
+                let hl = self.highlighter.as_ref().filter(|_| !long_row);
                 if let Some(h) = hl {
                     if let Some(w) = rows_src.wrapped.as_deref().filter(|w| li < w.len()) {
                         // ★ 접기 모드(nexa-sql 사용자 11-14): 논리 줄 전체를 한 번 토큰화하고 조각은 자기 글자 몫만 쓴다 —
