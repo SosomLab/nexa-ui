@@ -688,7 +688,7 @@ pub struct TextBox {
     lay_rev: std::cell::Cell<u64>,
     /// ★ 긴 줄의 접두 폭 캐시(nexa-sql T-182 · 11-29 실측: 줄바꿈 없는 1 MB 한 줄 = 다시 그릴 때마다 0.23초 — 캐럿 줄과 그 줄
     /// 그리기가 페인트마다 줄 전체의 글자 폭을 다시 쟀다). 열쇠가 같으면 다시 재지 않는다 · 긴 줄([`LONG_LINE`] 이상)만 · 몇 개만 둔다.
-    long_w: std::cell::RefCell<Vec<(LongKey, Rc<Vec<i32>>)>>,
+    long_w: std::cell::RefCell<Vec<(LongKey, Rc<LongTab>)>>,
     /// 긴 줄을 보이는 구간만 그린다(늘 켬 · 시험이 끈 것과 대조한다).
     long_window: bool,
     /// ★ 세로 이동의 **목표 x**(Sublime `xpos` · nexa-sql 사용자 09-19): ↑/↓를 연달아 누르는 동안 처음 출발한 시각 열을
@@ -1070,6 +1070,169 @@ struct MinimapKey {
 const LONG_LINE: usize = 4096;
 /// 긴 줄 캐시의 열쇠: (편집 판, 줄 시작 글자 인덱스, 바이트 길이, 글꼴 열쇠, 앞뒤 64바이트 지문).
 type LongKey = (u64, usize, usize, i32, u64);
+
+/// ★ 긴 줄의 **띠 표**(nexa-sql T-555 2단계): 줄 전체의 접두 폭(글자당 4바이트 · 32 MB 한 줄 = 128 MB)을 들지 않고,
+/// [`LONG_LINE`] 글자마다 한 띠로 나눠 **띠 시작의 x**(정수)와 바이트 자리만 든다(띠당 12~16바이트 · 32 MB = 수십 KB).
+/// 띠 안의 좌표는 필요할 때 그 띠만 다시 잰다(≤ 4096글자). 띠 시작 x = 앞 띠들의 폭(각각 올림)의 합 — 정수라서 띠 첫 글자부터
+/// 그리면 글자 자리와 좌표가 정확히 맞는다(줄 시작부터 f32로 쭉 더하던 종전 방식은 수천만 px 뒤에서 정밀도를 잃었다). 첫 띠는 종전과 같은 값.
+#[derive(Debug)]
+struct LongTab {
+    /// 줄의 글자 수.
+    n: usize,
+    /// 띠 `k` 시작의 x(줄 시작 기준 px) · 마지막 원소 = 줄 전체 폭. 길이 = 띠 수 + 1.
+    anchors: Vec<i32>,
+    /// 띠 `k` 시작의 바이트 자리(마지막 = 줄 바이트 길이) — ASCII 줄은 글자 = 바이트라 두지 않는다.
+    bytes: Option<Vec<usize>>,
+}
+
+impl LongTab {
+    fn build(ctx: &mut dyn DrawCtx, line: &str) -> Self {
+        let mut anchors = vec![0i32];
+        let mut tmp = Vec::new();
+        let mut x = 0i32;
+        if line.is_ascii() {
+            for band in line.as_bytes().chunks(LONG_LINE) {
+                // ASCII라 어느 자리에서 잘라도 글자 경계다.
+                ctx.text_prefix_widths(std::str::from_utf8(band).unwrap_or(""), &mut tmp);
+                x += tmp.last().copied().unwrap_or(0);
+                anchors.push(x);
+            }
+            return Self {
+                n: line.len(),
+                anchors,
+                bytes: None,
+            };
+        }
+        Self::build_rest(ctx, line, anchors, vec![0usize], 0, 0, x)
+    }
+
+    /// 비ASCII 줄의 띠(바이트 자리 `b0`부터) — 띠마다 글자 LONG_LINE개를 세어 자른다.
+    fn build_rest(
+        ctx: &mut dyn DrawCtx,
+        line: &str,
+        mut anchors: Vec<i32>,
+        mut bytes: Vec<usize>,
+        mut n: usize,
+        mut b0: usize,
+        mut x: i32,
+    ) -> Self {
+        let mut tmp = Vec::new();
+        while b0 < line.len() {
+            let rest = &line[b0..];
+            let (cnt, len) = match rest.char_indices().nth(LONG_LINE) {
+                Some((bi, _)) => (LONG_LINE, bi),
+                None => (rest.chars().count(), rest.len()),
+            };
+            ctx.text_prefix_widths(&rest[..len], &mut tmp);
+            x += tmp.last().copied().unwrap_or(0);
+            anchors.push(x);
+            b0 += len;
+            bytes.push(b0);
+            n += cnt;
+        }
+        Self {
+            n,
+            anchors,
+            bytes: Some(bytes),
+        }
+    }
+
+    fn bands(&self) -> usize {
+        self.anchors.len() - 1
+    }
+
+    fn total(&self) -> i32 {
+        self.anchors.last().copied().unwrap_or(0)
+    }
+
+    /// 띠 `k`의 바이트 범위.
+    fn band_bytes(&self, k: usize, line_len: usize) -> (usize, usize) {
+        match &self.bytes {
+            Some(b) => (b[k], b[k + 1]),
+            None => (k * LONG_LINE, ((k + 1) * LONG_LINE).min(line_len)),
+        }
+    }
+
+    /// 글자 `c0..=c1`의 경계 x(줄 시작 기준 · 길이 = c1 - c0 + 1)와 그 글의 바이트 범위. 걸친 띠만 잰다.
+    fn span(
+        &self,
+        ctx: &mut dyn DrawCtx,
+        line: &str,
+        c0: usize,
+        c1: usize,
+    ) -> (Vec<i32>, (usize, usize)) {
+        let (c0, c1) = (c0.min(self.n), c1.min(self.n).max(c0.min(self.n)));
+        let mut xs = Vec::with_capacity(c1 - c0 + 1);
+        let mut tmp = Vec::new();
+        let (mut bs, mut be) = (line.len(), line.len());
+        let last = self.bands().saturating_sub(1);
+        let (k0, k1) = (
+            (c0 / LONG_LINE).min(last),
+            (c1.saturating_sub(1) / LONG_LINE).min(last),
+        );
+        for k in k0..=k1.max(k0) {
+            let (b0, b1) = self.band_bytes(k, line.len());
+            let band = &line[b0..b1];
+            ctx.text_prefix_widths(band, &mut tmp);
+            let base = k * LONG_LINE;
+            // 이 띠에서 쓸 글자 범위(띠 기준) — 띠의 끝 경계는 다음 띠의 시작과 같은 x라 마지막 띠에서만 넣는다.
+            let lo = c0.saturating_sub(base).min(tmp.len() - 1);
+            let hi = (c1 - base).min(tmp.len() - 1);
+            let take_hi = if k == k1.max(k0) { hi } else { tmp.len() - 2 };
+            if lo <= take_hi {
+                for &v in &tmp[lo..=take_hi] {
+                    xs.push(self.anchors[k] + v);
+                }
+            }
+            let at = |c: usize| {
+                if self.bytes.is_none() {
+                    b0 + c
+                } else {
+                    band.char_indices().nth(c).map_or(b1, |(i, _)| b0 + i)
+                }
+            };
+            if k == k0 {
+                bs = at(lo);
+            }
+            if k == k1.max(k0) {
+                be = at(hi);
+            }
+        }
+        if xs.is_empty() {
+            xs.push(self.total());
+        }
+        (xs, (bs.min(be), be))
+    }
+
+    /// 글자 `c` 경계의 x.
+    fn x_at(&self, ctx: &mut dyn DrawCtx, line: &str, c: usize) -> i32 {
+        self.span(ctx, line, c, c).0[0]
+    }
+
+    /// x 구간 `[lo, hi]`에 걸치는 글자 범위 — 시작은 띠 눈금으로 내리고(가로로 스크롤해도 같은 띠 안에서는 그리기 시작이 같다),
+    /// 끝은 `hi`를 넘는 첫 글자까지.
+    fn window(&self, ctx: &mut dyn DrawCtx, line: &str, lo: i32, hi: i32) -> (usize, usize) {
+        let last = self.bands().saturating_sub(1);
+        let k0 = self
+            .anchors
+            .partition_point(|&x| x <= lo)
+            .saturating_sub(1)
+            .min(last);
+        let k1 = self
+            .anchors
+            .partition_point(|&x| x <= hi)
+            .saturating_sub(1)
+            .min(last)
+            .max(k0);
+        let (b0, b1) = self.band_bytes(k1, line.len());
+        let mut tmp = Vec::new();
+        ctx.text_prefix_widths(&line[b0..b1], &mut tmp);
+        let rel = hi - self.anchors[k1];
+        let c1 =
+            (k1 * LONG_LINE + tmp.partition_point(|&x| x <= rel).min(tmp.len() - 1)).min(self.n);
+        (k0 * LONG_LINE, c1.max(k0 * LONG_LINE))
+    }
+}
 
 /// 멀티라인 한 줄의 화면 배치(클릭 매핑용 · 페인트가 채운다).
 #[derive(Clone, Debug)]
@@ -3100,10 +3263,27 @@ impl TextBox {
         font_key: i32,
         cache: bool,
     ) -> Rc<Vec<i32>> {
-        if !cache || line.len() < LONG_LINE {
+        if line.len() < LONG_LINE {
             let mut w = Vec::new();
             ctx.text_prefix_widths(line, &mut w);
             return Rc::new(w);
+        }
+        // 긴 줄의 줄 전체 좌표(조합 중 · 구간 그리기를 끈 시험) = 띠 표와 같은 값으로(구간 그리기와 좌표가 갈리지 않게).
+        let tab = self.long_tab(ctx, line, start, font_key, cache);
+        Rc::new(tab.span(ctx, line, 0, tab.n).0)
+    }
+
+    /// 긴 줄([`LONG_LINE`] 이상)의 띠 표 — 캐시에서(열쇠가 같으면 다시 재지 않는다). `cache` = false면(조합 중인 줄 등) 늘 새로.
+    fn long_tab(
+        &self,
+        ctx: &mut dyn DrawCtx,
+        line: &str,
+        start: usize,
+        font_key: i32,
+        cache: bool,
+    ) -> Rc<LongTab> {
+        if !cache {
+            return Rc::new(LongTab::build(ctx, line));
         }
         let b = line.as_bytes();
         let mut fp = 0xcbf2_9ce4_8422_2325u64;
@@ -3114,12 +3294,9 @@ impl TextBox {
         if let Some((_, w)) = self.long_w.borrow().iter().find(|(k, _)| *k == key) {
             return w.clone();
         }
-        let mut w = Vec::new();
-        ctx.text_prefix_widths(line, &mut w);
-        let w = Rc::new(w);
+        let w = Rc::new(LongTab::build(ctx, line));
         let mut c = self.long_w.borrow_mut();
-        // 지난 편집 판의 것은 다시 쓰이지 않는다(열쇠에 편집 판이 든다) → 버린다. 남겨 두면 긴 줄을 한 글자 고칠 때마다 줄 전체 폭 표가
-        //   하나씩(글자당 4바이트) 여덟 개까지 쌓였다(32 MB 한 줄 = 최대 1 GB · nexa-sql T-555 12-10).
+        // 지난 편집 판의 것은 다시 쓰이지 않는다(열쇠에 편집 판이 든다) → 버린다.
         let rev = key.0;
         c.retain(|(k, _)| k.0 == rev);
         if c.len() >= 8 {
@@ -3244,10 +3421,8 @@ impl TextBox {
                     // 긴 줄의 폭 = 접두 폭 표의 마지막 값 — 그리기가 곧 같은 표를 쓰므로(열쇠가 같다) 줄 전체를 두 번 재지 않는다
                     //   (종전엔 여기서 `text_width`로 한 번 · 그리기에서 접두 폭으로 또 한 번 = 32 MB 한 줄이면 측정이 두 배 ·
                     //   nexa-sql T-555). 값은 `text_width`와 같다(접두 폭의 불변식 · 셰이핑을 켠 경우만 다를 수 있어 종전 길).
-                    self.prefix_widths(ctx, &row, buf.line_start(li), font_key, true)
-                        .last()
-                        .copied()
-                        .unwrap_or(0)
+                    self.long_tab(ctx, &row, buf.line_start(li), font_key, true)
+                        .total()
                 } else {
                     ctx.text_width(&row)
                 };
@@ -4741,8 +4916,16 @@ impl TextBox {
         let caret_col = disp_caret.saturating_sub(caret_start);
         // 폭 캐시 열쇠 = 글꼴(0의 폭) + 코드 표시 여부(바꾸면 같은 글의 폭이 달라진다).
         let font_key = ctx.text_width("0") * 2 + i32::from(self.invisible_codes);
-        let cw = self.prefix_widths(ctx, &caret_str, caret_start, font_key, preedit_n == 0);
-        let caret_px = cw.get(caret_col).copied().unwrap_or(0);
+        // 긴 줄의 캐럿 x = 띠 표에서 그 띠만 잰다(줄 전체 좌표 배열을 만들지 않는다 · T-555 2단계).
+        let caret_px = if caret_str.len() >= LONG_LINE && preedit_n == 0 {
+            self.long_tab(ctx, &caret_str, caret_start, font_key, true)
+                .x_at(ctx, &caret_str, caret_col)
+        } else {
+            self.prefix_widths(ctx, &caret_str, caret_start, font_key, preedit_n == 0)
+                .get(caret_col)
+                .copied()
+                .unwrap_or(0)
+        };
         // 콘텐츠 크기(스크롤바·클램프용) — 모든 줄의 최대 폭 + 총 높이. on_event가 폰트를 못 재므로 여기서 실측한다.
         // ★ 줄별 폭은 캐시하고 **버퍼의 변경 기록으로 바뀐 줄만** 다시 잰다(T-142 · 종전 = 편집마다 전 행 해시 비교).
         //   접기 모드는 가로 스크롤이 없어 폭이 필요 없다. preedit는 폭에 넣지 않는다(조합 중 몇 글자).
@@ -5096,57 +5279,26 @@ impl TextBox {
                 }
             }
             let view = clipv(Rect::new(tx, y, avail, lh)).unwrap_or(Rect::new(tx, y, avail, 0));
-            let w = self.prefix_widths(ctx, line_str, *start_idx, font_key, preedit_n == 0);
-            // ★ 긴 줄은 **보이는 구간만** 그린다(nexa-sql T-555 1단계): 화면에 걸치는 글자 구간(± 화면 한 폭)을 접두 폭에서 이분 탐색으로
-            //   찾아, 아래의 모든 계산(선택 · 찾기 · 장식 · 글자/색 배열 · 그리기 글 · 클릭용 좌표)이 그 구간을 "한 줄"로 보게 한다 —
-            //   종전엔 줄 전체에 비례하는 배열을 페인트마다 만들었다(글자당 ≈13바이트 · 32 MB 한 줄 = 4억 바이트대). 폭 값은 줄 시작
-            //   기준 그대로 잘라 쓰므로 x는 달라지지 않는다. 줄의 진짜 시작은 `row_start`에 남긴다(줄 찾기 · 세로 이동).
+            // ★ 긴 줄은 **보이는 구간만** 그린다(nexa-sql T-555): 화면에 걸치는 글자 구간(± 화면 한 폭)만 "한 줄"로 보고 아래의 모든
+            //   계산(선택 · 찾기 · 장식 · 글자/색 배열 · 그리기 글 · 클릭용 좌표)을 한다 — 종전엔 줄 전체에 비례하는 배열을 페인트마다
+            //   만들었다. 2단계 = 좌표는 **띠 표**([`LongTab`])에서 걸친 띠만 재서 얻는다(줄 전체 접두 폭 배열을 들지 않는다).
+            //   구간 시작은 띠 눈금(4096글자)이라 가로로 스크롤해도 같은 띠 안에서는 글자 자리가 그대로다. 줄의 진짜 시작은 `row_start`.
             let row_start = *start_idx;
             // 긴 줄인지는 **줄 전체 길이**로 정한다 — 아래에서 구간으로 바꾼 뒤의 길이로 보면 구간이 짧아 구문 강조가 되살아난다
             //   (구간 첫머리의 문자열 · 주석 상태를 모른 채 칠해 색이 틀린다 · 12-10 화소 대조에서 발견).
             let long_row = line_str.len() >= LONG_LINE;
-            let win: Option<(usize, usize)> =
-                (self.long_window && long_row && w.len() == line_len + 1)
-                    .then(|| {
-                        let (lo, hi) = (vx0 - dx - avail, vx1 - dx + avail);
-                        // 구간 시작은 **고정 눈금**(4096글자마다)으로 내린다 — 그리기는 구간 첫 글자의 정수 x에서 글자 폭을 다시 더해 가므로
-                        //   (줄 시작부터 더한 것과 소수점 아래가 다를 수 있다 = 1 px 미만) 시작이 스크롤마다 바뀌면 글자가 미세하게 떨린다.
-                        //   눈금에 묶으면 가로로 스크롤해도 같은 눈금 안에서는 글자 자리가 그대로다. 앞쪽 4096글자 안은 줄 시작 = 종전과 같다.
-                        let c0 = (w
-                            .partition_point(|&x| x < lo)
-                            .saturating_sub(1)
-                            .min(line_len)
-                            / LONG_LINE)
-                            * LONG_LINE;
-                        let c1 = w.partition_point(|&x| x <= hi).min(line_len).max(c0);
-                        (c0, c1)
-                    })
-                    .filter(|&(c0, c1)| c0 > 0 || c1 < line_len);
             let win_start;
-            let (start_idx, line_str, line_len, w): (&usize, &str, usize, Rc<Vec<i32>>) = match win
-            {
-                Some((c0, c1)) => {
-                    let (b0, b1) = if line_str.is_ascii() {
-                        (c0, c1)
-                    } else {
-                        let at = |c: usize| {
-                            line_str
-                                .char_indices()
-                                .nth(c)
-                                .map_or(line_str.len(), |(i, _)| i)
-                        };
-                        (at(c0), at(c1))
-                    };
+            let (start_idx, line_str, line_len, w): (&usize, &str, usize, Rc<Vec<i32>>) =
+                if self.long_window && long_row && preedit_n == 0 {
+                    let tab = self.long_tab(ctx, line_str, row_start, font_key, true);
+                    let (c0, c1) = tab.window(ctx, line_str, vx0 - dx - avail, vx1 - dx + avail);
+                    let (xs, (b0, b1)) = tab.span(ctx, line_str, c0, c1);
                     win_start = row_start + c0;
-                    (
-                        &win_start,
-                        &line_str[b0..b1],
-                        c1 - c0,
-                        Rc::new(w[c0..=c1].to_vec()),
-                    )
-                }
-                None => (start_idx, line_str, line_len, w),
-            };
+                    (&win_start, &line_str[b0..b1], c1 - c0, Rc::new(xs))
+                } else {
+                    let w = self.prefix_widths(ctx, line_str, row_start, font_key, preedit_n == 0);
+                    (start_idx, line_str, line_len, w)
+                };
             // 선택 반전(줄 범위와 겹치는 부분만 · 뷰포트로 클립 · 텍스트 아래 먼저 · 구간마다).
             for (a, e) in sels.iter().copied() {
                 let (ls, le) = (*start_idx, *start_idx + line_len);
@@ -5359,7 +5511,11 @@ impl TextBox {
                 while ci < lchars.len() {
                     let col = colors[ci];
                     let mut end = ci + 1;
-                    while end < lchars.len() && colors[end] == col {
+                    // 긴 줄은 띠 경계에서 런을 끊는다 — 띠 시작의 x가 정수라 띠마다 새로 그려야 글자 자리와 좌표가 맞는다(구간 시작은 띠 눈금).
+                    while end < lchars.len()
+                        && colors[end] == col
+                        && (!long_row || end % LONG_LINE != 0)
+                    {
                         end += 1;
                     }
                     let sx = dx + w.get(ci).copied().unwrap_or(0);
@@ -8618,6 +8774,53 @@ mod long_line_tests {
         }
     }
 
+    /// 띠 표(T-555 2단계): 한글이 섞인 줄(바이트 ≠ 글자) · 띠 경계에 걸친 구간 · 끝 구간의 좌표와 바이트 범위가 줄 전체로 잰 것과 같다.
+    #[test]
+    fn long_tab_spans_match_full_prefix_widths() {
+        for line in [
+            "ab 가나 cd,".repeat(LONG_LINE / 2),
+            "x".repeat(LONG_LINE * 3),
+            "가".repeat(LONG_LINE + 7),
+            "abc".repeat(LONG_LINE / 3 + 1),
+        ] {
+            let mut fresh = Vec::new();
+            DrawCtx::text_prefix_widths(&mut ProbeCtx, &line, &mut fresh);
+            let tab = LongTab::build(&mut ProbeCtx, &line);
+            let n = line.chars().count();
+            assert_eq!((tab.n, tab.total()), (n, *fresh.last().unwrap()));
+            assert_eq!(tab.anchors.len(), n.div_ceil(LONG_LINE) + 1);
+            let byte_of = |c: usize| line.char_indices().nth(c).map_or(line.len(), |(i, _)| i);
+            for (c0, c1) in [
+                (0, 0),
+                (0, 10),
+                (0, n),
+                (LONG_LINE - 3, LONG_LINE + 3),
+                (LONG_LINE, LONG_LINE),
+                (LONG_LINE, n),
+                (n.saturating_sub(5), n),
+                (n, n),
+                (17, LONG_LINE * 2 + 1),
+            ] {
+                let (c0, c1) = (c0.min(n), c1.min(n));
+                let (xs, (b0, b1)) = tab.span(&mut ProbeCtx, &line, c0, c1);
+                assert_eq!(xs[..], fresh[c0..=c1], "c0={c0} c1={c1}");
+                assert_eq!((b0, b1), (byte_of(c0), byte_of(c1)), "c0={c0} c1={c1}");
+            }
+            // 구간 찾기: 시작은 띠 눈금 · 끝은 hi를 넘는 첫 글자(줄 끝을 넘지 않는다) · 구간이 [lo, hi]를 덮는다.
+            for (lo, hi) in [
+                (0, 50),
+                (fresh[n / 2] - 30, fresh[n / 2] + 30),
+                (tab.total() - 5, tab.total() + 500),
+                (-100, -1),
+            ] {
+                let (c0, c1) = tab.window(&mut ProbeCtx, &line, lo, hi);
+                assert!(c0 % LONG_LINE == 0 && c0 <= c1 && c1 <= n);
+                assert!(fresh[c0] <= lo.max(0));
+                assert!(c1 == n || fresh[c1] > hi, "lo={lo} hi={hi} c1={c1}");
+            }
+        }
+    }
+
     /// 긴 줄의 접두 폭은 캐시에서 온다 — 값은 새로 잰 것과 같고, 글이 바뀌면 다시 잰다(nexa-sql T-182).
     #[test]
     fn long_line_prefix_widths_are_cached_and_follow_edits() {
@@ -8635,7 +8838,21 @@ mod long_line_tests {
         let cached = t.long_w.borrow()[0].1.clone();
         let mut fresh = Vec::new();
         DrawCtx::text_prefix_widths(&mut ProbeCtx, &long, &mut fresh);
-        assert_eq!(*cached, fresh);
+        // 띠 표 = 띠마다 시작 x 하나(줄 전체 좌표 배열이 아니다) · 전체 폭과 임의 글자의 x는 새로 잰 것과 같다.
+        assert_eq!(cached.n + 1, fresh.len());
+        assert_eq!(cached.anchors.len(), cached.n.div_ceil(LONG_LINE) + 1);
+        assert_eq!(cached.total(), *fresh.last().unwrap());
+        for c in [
+            0,
+            1,
+            LONG_LINE - 1,
+            LONG_LINE,
+            LONG_LINE + 1,
+            cached.n / 2,
+            cached.n,
+        ] {
+            assert_eq!(cached.x_at(&mut ProbeCtx, &long, c), fresh[c], "c={c}");
+        }
         // 화면 좌표는 보이는 구간(± 화면 한 폭)만 — 줄 전체가 아니다 · 값은 같은 폭에서 나온다(구간 첫 글자 기준으로 대조).
         let lay = t.line_lay.borrow();
         assert!(
@@ -8656,7 +8873,7 @@ mod long_line_tests {
         t.on_event(&InputEvent::Char { c: 'x', now_ms: 0 }, &mut inv);
         t.paint(&mut ProbeCtx, &theme);
         let n = t.text().lines().next().map_or(0, |l| l.chars().count());
-        assert!(t.long_w.borrow().iter().any(|(_, w)| w.len() == n + 1));
+        assert!(t.long_w.borrow().iter().any(|(_, w)| w.n == n));
         // 지난 편집 판의 폭 표는 남지 않는다(고칠 때마다 쌓이지 않는다) · 여러 번 고쳐도 하나.
         assert_eq!(t.long_w.borrow().len(), 1);
         for _ in 0..3 {
