@@ -400,6 +400,9 @@ mod mac {
         seq: u64,
         /// 행 간격이 폭과 다를 때만 쓰는 중간 버퍼.
         staging: Vec<u32>,
+        /// 중간 버퍼에 지난 프레임이 그대로 들어 있다(present를 한 번 거쳤고 그 뒤로 놓거나 크기를 바꾸지 않았다) —
+        /// 거짓이면 다음 프레임의 나이 = 0(모름 = 전체 다시 그리기).
+        staging_live: bool,
         /// sRGB 색 공간의 직렬화(표면마다 태그로 단다).
         srgb_plist: CfRef,
     }
@@ -475,6 +478,7 @@ mod mac {
                 skips: 0,
                 forced: 0,
                 staging: Vec::new(),
+                staging_live: false,
                 srgb_plist,
             })
         }
@@ -497,6 +501,9 @@ mod mac {
             self.front = None;
             self.locked = None;
             self.seq = 0;
+            // 중간 버퍼는 옛 크기 것 — 놓는다(새 폭이 행 간격과 맞으면 다시는 안 쓴다 · 안 맞으면 다음 프레임이 새로 잡는다).
+            self.staging = Vec::new();
+            self.staging_live = false;
             // SAFETY: 우리 레이어 · 메인 스레드.
             unsafe {
                 self.begin();
@@ -545,8 +552,10 @@ mod mac {
             let direct = row_bytes == self.w * 4;
             let age = if direct {
                 super::surface_age(self.seq, self.pool[i].seq)
-            } else {
+            } else if self.staging_live {
                 super::staging_age(self.seq)
+            } else {
+                0
             };
             let pixels: &mut [u32] = if direct {
                 // SAFETY: 표면 메모리는 `row_bytes × h` = `w × 4 × h` 바이트 · 페이지 정렬(u32 정렬 충족) · 잠겨 있는 동안 우리만 쓴다.
@@ -690,6 +699,7 @@ mod mac {
                             *d = *s | 0xFF00_0000;
                         }
                     }
+                    self.staging_live = true;
                 }
                 IOSurfaceUnlock(raw, 0, std::ptr::null_mut());
                 self.begin();
@@ -722,8 +732,16 @@ mod mac {
             let keep = |i: usize, front: Option<usize>, locked: Option<usize>| {
                 Some(i) == front || Some(i) == locked
             };
+            // ★ 중간 버퍼도 놓는다(12-20): 행 간격이 폭과 안 맞는 창(예: 레티나 로그인 창 1496 px = 장 하나 크기 7.75 MB)은 풀을
+            //   비워도 이 버퍼가 남았다. 열린 프레임이 없을 때만 · 다음 프레임은 나이 0(전체 다시 그리기)으로 새로 잡는다.
+            let mut freed = 0;
+            if self.locked.is_none() && self.staging.capacity() > 0 {
+                self.staging = Vec::new();
+                self.staging_live = false;
+                freed = 1;
+            }
             if (0..self.pool.len()).all(|i| keep(i, self.front, self.locked)) {
-                return 0;
+                return freed;
             }
             let old = std::mem::take(&mut self.pool);
             let (mut nf, mut nl) = (None, None);
@@ -743,7 +761,7 @@ mod mac {
             self.front = nf;
             self.prev = None; // 유휴 ≥ 수백 ms 뒤라 합성기는 그 앞 장을 놓았다.
             self.locked = nl;
-            dropped
+            dropped + freed
         }
         /// 지금 풀에 있는 표면 수(진단).
         #[must_use]

@@ -97,6 +97,9 @@ const COMET_STEPS: usize = 8;
 pub const BLINK_MS: u64 = 130;
 pub const BLINK_PHASES: u64 = 4;
 const FLASH_MS: u64 = 520;
+/// 움직이는 동안의 그림 간격(ms · ≈30장/초). `tick`이 매번 참을 돌려주면 호스트가 그리기 → 틱 → 그리기로 쉬지 않고 돌아
+/// 진행 표시가 떠 있는 내내 한 코어를 쓴다(nexa-sql T-575 · T-576과 같은 꼴 · 12-20).
+const FRAME_MS: u64 = 33;
 
 /// 상자 하나의 진행 표시 상태(상자가 소유 · 시계 = 호스트 `tick(now_ms)`).
 #[derive(Debug, Default)]
@@ -112,11 +115,17 @@ pub struct BusyRing {
     run_start: Option<u64>,
     run_pending: bool,
     done_pending: bool,
+    /// 마지막으로 "다시 그려라"를 돌려준 그림 번호(`now / FRAME_MS`) — 같은 번호 안에서는 다시 그리지 않는다.
+    shown: Option<u64>,
+    /// 상태가 바뀌어 다음 tick에 꼭 한 번 그려야 한다.
+    dirty: bool,
 }
 
 impl BusyRing {
-    /// 시계 전진 — 돌려주는 값 = 아직 움직이는 그림이 있다(호스트가 프레임을 이어 간다).
+    /// 시계 전진 — 돌려주는 값 = **지금 다시 그릴 것이 있다**(상태가 바뀌었거나 움직이는 그림의 다음 장 = [`FRAME_MS`]마다 한 번).
+    /// 다음 장까지 깨어 있어야 하는지는 [`BusyRing::animating`]으로 본다(호스트의 프레임 타이머).
     pub fn tick(&mut self, now_ms: u64) -> bool {
+        let was = self.animating();
         self.now = now_ms;
         if self.run_pending {
             self.run_pending = false;
@@ -145,8 +154,21 @@ impl BusyRing {
         {
             self.state = BusyState::Idle;
             self.blink_start = None;
+            self.dirty = true;
         }
-        self.animating()
+        let anim = self.animating();
+        // 움직임이 방금 끝났다 = 멈춘 그림을 한 번 더 그린다(마지막 장이 깜빡임 도중이었을 수 있다).
+        let mut redraw = core::mem::take(&mut self.dirty) || (was && !anim);
+        if anim {
+            let frame = now_ms / FRAME_MS;
+            if self.shown != Some(frame) {
+                self.shown = Some(frame);
+                redraw = true;
+            }
+        } else {
+            self.shown = None;
+        }
+        redraw
     }
 
     fn finish_done(&mut self) {
@@ -154,6 +176,7 @@ impl BusyRing {
         self.blink_pending = true;
         self.blink_start = None;
         self.state = BusyState::Done;
+        self.dirty = true;
     }
 
     /// 호스트가 상태를 알려 준다(진행 = Running · 끝 = Done · 검색어 없음 = Idle).
@@ -199,6 +222,7 @@ impl BusyRing {
             self.done_pending = false;
         }
         self.state = st;
+        self.dirty = true;
     }
 
     #[must_use]
@@ -213,6 +237,7 @@ impl BusyRing {
             self.state = BusyState::Idle;
             self.blink_start = None;
             self.blink_pending = false;
+            self.dirty = true;
         }
     }
 
@@ -428,6 +453,7 @@ mod tests {
             hold_ms: 0,
             ..BusyStyle::default()
         });
+        running_redraws_once_per_frame();
         let mut a = BusyRing::default();
         assert!(!a.animating());
         a.set_state(BusyState::Running);
@@ -437,7 +463,12 @@ mod tests {
         assert!(a.tick(1010), "첫 tick에 깜빡임 시작");
         assert!(a.tick(1010 + BLINK_MS * BLINK_PHASES - 1));
         assert!(
-            !a.tick(1010 + BLINK_MS * BLINK_PHASES + 1),
+            a.tick(1010 + BLINK_MS * BLINK_PHASES + 1),
+            "끝난 순간 멈춘 그림을 한 번 그린다"
+        );
+        assert!(!a.animating());
+        assert!(
+            !a.tick(1010 + BLINK_MS * BLINK_PHASES + 2),
             "끝나면 멈춘다(완료 테두리는 정적)"
         );
         assert_eq!(a.state(), BusyState::Done);
@@ -485,5 +516,25 @@ mod tests {
         assert!(!off.animating());
         assert_eq!(off.state(), BusyState::Running);
         set_busy_style(BusyStyle::default());
+    }
+
+    /// 도는 동안 다시 그리기는 [`FRAME_MS`]마다 한 번 — 같은 그림 번호 안의 tick은 거짓(호스트가 쉬지 않고 그리지 않게).
+    /// (전역 스타일을 함께 쓰는 `state_machine_blink_hold_and_disabled` 안에서 부른다 — 따로 돌면 서로의 설정을 덮어쓴다.)
+    fn running_redraws_once_per_frame() {
+        let mut a = BusyRing::default();
+        a.set_state(BusyState::Running);
+        let t0 = 10 * FRAME_MS;
+        assert!(a.tick(t0), "첫 장");
+        let mut n = 0;
+        for dt in 1..=(10 * FRAME_MS) {
+            assert!(a.animating(), "도는 동안은 깨어 있어야 한다");
+            if a.tick(t0 + dt) {
+                n += 1;
+            }
+        }
+        assert_eq!(n, 10, "1 ms마다 불러도 장 수만큼만");
+        a.set_state(BusyState::Idle);
+        assert!(a.tick(t0 + 10 * FRAME_MS + 1), "꺼진 순간 한 번 지운다");
+        assert!(!a.tick(t0 + 10 * FRAME_MS + 2));
     }
 }
