@@ -374,6 +374,88 @@ pub fn home_dir() -> Option<PathBuf> {
         .filter(|p| p.is_dir())
 }
 
+/// 바탕 화면 · 문서 · 다운로드의 **실제 자리**(존재하는 폴더만 · 그 밖의 종류 = `None`).
+///
+/// `홈/Downloads`로 고정하면 틀리는 경우가 OS마다 있다(12-22):
+/// - Windows = 알려진 폴더를 다른 드라이브나 OneDrive로 옮길 수 있다 → 셸에 묻는다(`shell:Downloads` 등 · `SHParseDisplayName`).
+/// - Linux = xdg-user-dirs가 현지화한다(`~/다운로드` · `~/문서` · `~/바탕화면`) → `user-dirs.dirs`를 읽는다.
+/// - macOS = 디스크의 이름은 늘 영문(표시만 현지화) → 그대로.
+///
+/// 어느 쪽이든 못 찾으면 `홈/<영문 이름>`.
+#[must_use]
+pub fn known_dir(kind: PlaceKind) -> Option<PathBuf> {
+    let (sub, _alias, _xdg) = match kind {
+        PlaceKind::Desktop => ("Desktop", "Desktop", "XDG_DESKTOP_DIR"),
+        PlaceKind::Documents => ("Documents", "Personal", "XDG_DOCUMENTS_DIR"),
+        PlaceKind::Downloads => ("Downloads", "Downloads", "XDG_DOWNLOAD_DIR"),
+        _ => return None,
+    };
+    let home = home_dir()?;
+    #[cfg(windows)]
+    if let Some(p) = shell::known_folder(_alias).filter(|p| p.is_dir()) {
+        return Some(p);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let conf = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
+            .join("user-dirs.dirs");
+        if let Some(p) = fs::read_to_string(conf)
+            .ok()
+            .and_then(|t| parse_user_dirs(&t, &home, _xdg))
+            .filter(|p| p.is_dir())
+        {
+            return Some(p);
+        }
+    }
+    Some(home.join(sub)).filter(|p| p.is_dir())
+}
+
+/// `user-dirs.dirs`(xdg-user-dirs)에서 `key`의 폴더 — 줄 꼴 `XDG_DOWNLOAD_DIR="$HOME/다운로드"`(또는 절대 경로).
+/// 규격대로 `$HOME/…`과 절대 경로만 받는다 · 따옴표 안의 `\"` `\\` `\$`만 푼다 · 주석(`#`) · 다른 꼴은 무시.
+#[must_use]
+pub fn parse_user_dirs(text: &str, home: &Path, key: &str) -> Option<PathBuf> {
+    let mut found = None;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix(key) else {
+            continue;
+        };
+        let Some(v) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let v = v.trim();
+        let Some(v) = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+            continue;
+        };
+        let mut val = String::with_capacity(v.len());
+        let mut it = v.chars();
+        while let Some(c) = it.next() {
+            if c == '\\' {
+                if let Some(n) = it.next() {
+                    val.push(n);
+                }
+            } else {
+                val.push(c);
+            }
+        }
+        let p = if let Some(rel) = val.strip_prefix("$HOME/") {
+            home.join(rel)
+        } else if val == "$HOME" {
+            home.to_path_buf()
+        } else if val.starts_with('/') {
+            PathBuf::from(val)
+        } else {
+            continue;
+        };
+        // 같은 키가 여러 번이면 마지막 줄(셸이 읽는 순서와 같다).
+        found = Some(p);
+    }
+    found
+}
+
 /// 표준 장소 — 존재하는 것만. 순서: 홈 · 바탕 화면 · 문서 · 다운로드 · 드라이브/볼륨.
 #[must_use]
 pub fn places() -> Vec<Place> {
@@ -392,8 +474,8 @@ pub fn places() -> Vec<Place> {
             (PlaceKind::Documents, "Documents"),
             (PlaceKind::Downloads, "Downloads"),
         ] {
-            let p = home.join(sub);
-            if p.is_dir() {
+            // ★ OS가 아는 실제 자리 먼저(옮긴 폴더 · 현지화 이름) — 없으면 `홈/<영문 이름>`([`known_dir`]).
+            if let Some(p) = known_dir(kind).filter(|p| *p != home) {
                 out.push(Place {
                     kind,
                     name: sub.to_string(),
@@ -545,12 +627,20 @@ pub mod naming {
         if name.len() > 255 {
             return Err(NameError::TooLong);
         }
-        let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || ((stem.starts_with("COM") || stem.starts_with("LPT"))
-                && stem.len() == 4
-                && stem.as_bytes()[3].is_ascii_digit()
-                && stem.as_bytes()[3] != b'0');
+        // Windows는 예약어 뒤의 공백도 무시한다(`CON .sql` = `CON`) · 콘솔 장치 `CONIN$` · `CONOUT$`도 예약.
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end()
+            .to_ascii_uppercase();
+        let reserved = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
         if reserved {
             return Err(NameError::Reserved);
         }
@@ -1489,6 +1579,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn user_dirs_file_gives_localized_folders() {
+        let home = Path::new("/home/u");
+        let text = "# This file is written by xdg-user-dirs-update\n\
+                    XDG_DESKTOP_DIR=\"$HOME/바탕화면\"\n\
+                    XDG_DOWNLOAD_DIR=\"$HOME/다운로드\"\n\
+                    XDG_DOCUMENTS_DIR=\"/data/문서\"\n\
+                    XDG_MUSIC_DIR=\"$HOME/\"\n\
+                    XDG_PICTURES_DIR=relative/path\n\
+                    XDG_VIDEOS_DIR=\"a \\\"b\\\"\"\n";
+        let get = |k| parse_user_dirs(text, home, k);
+        assert_eq!(
+            get("XDG_DOWNLOAD_DIR"),
+            Some(PathBuf::from("/home/u/다운로드"))
+        );
+        assert_eq!(
+            get("XDG_DESKTOP_DIR"),
+            Some(PathBuf::from("/home/u/바탕화면"))
+        );
+        assert_eq!(get("XDG_DOCUMENTS_DIR"), Some(PathBuf::from("/data/문서")));
+        // `$HOME/` = 그 종류를 끈 것(홈 자체) · 따옴표 없는 값 · 상대 경로 · 없는 키 = 쓰지 않는다.
+        assert_eq!(get("XDG_MUSIC_DIR"), Some(PathBuf::from("/home/u/")));
+        assert_eq!(get("XDG_PICTURES_DIR"), None);
+        assert_eq!(get("XDG_VIDEOS_DIR"), None);
+        assert_eq!(get("XDG_TEMPLATES_DIR"), None);
+        // 마지막 줄이 이긴다.
+        let twice = "XDG_DOWNLOAD_DIR=\"$HOME/a\"\nXDG_DOWNLOAD_DIR=\"$HOME/b\"\n";
+        assert_eq!(
+            parse_user_dirs(twice, home, "XDG_DOWNLOAD_DIR"),
+            Some(PathBuf::from("/home/u/b"))
+        );
+    }
+
+    #[test]
+    fn known_dir_is_an_existing_folder_or_none() {
+        for k in [
+            PlaceKind::Desktop,
+            PlaceKind::Documents,
+            PlaceKind::Downloads,
+        ] {
+            if let Some(p) = known_dir(k) {
+                assert!(p.is_dir(), "{k:?} = {}", p.display());
+            }
+        }
+        assert_eq!(known_dir(PlaceKind::Home), None);
+        assert_eq!(known_dir(PlaceKind::Drive), None);
+    }
+
+    #[test]
     fn natural_sort_orders_numbers_by_value() {
         let mut v = vec!["Script_10.sql", "script_2.sql", "Script_1.sql", "b", "A"];
         v.sort_by(|a, b| natural_cmp(a, b));
@@ -1525,6 +1663,11 @@ mod tests {
         assert_eq!(validate(""), Err(NameError::Empty));
         assert_eq!(validate("a:b"), Err(NameError::BadChar(':')));
         assert_eq!(validate("con.sql"), Err(NameError::Reserved));
+        assert_eq!(validate("CON .sql"), Err(NameError::Reserved));
+        assert_eq!(validate("conin$"), Err(NameError::Reserved));
+        assert_eq!(validate("CONOUT$.txt"), Err(NameError::Reserved));
+        assert_eq!(validate("console.sql"), Ok(()));
+        assert_eq!(validate("새 쿼리.sql"), Ok(()));
         assert_eq!(validate("x."), Err(NameError::TrailingDotOrSpace));
         assert!(validate("보고서 2026.sql").is_ok());
     }

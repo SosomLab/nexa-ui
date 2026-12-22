@@ -85,7 +85,8 @@ fn split_offset(t: &str) -> Option<(&str, String)> {
     let digits = &off[1..];
     let (h, m) = match digits.split_once(':') {
         Some((h, m)) => (h, m),
-        None if digits.len() == 4 => (&digits[..2], &digits[2..]),
+        // 4바이트라도 숫자가 아닐 수 있다(`+한a` = 3+1바이트 → `[..2]`가 글자 중간) — ASCII일 때만 자른다.
+        None if digits.len() == 4 && digits.is_ascii() => (&digits[..2], &digits[2..]),
         None => (digits, "00"),
     };
     if h.is_empty()
@@ -252,6 +253,14 @@ fn fmt_time((h, m, s, frac): (u32, u32, u32, String)) -> String {
 mod tests {
     use super::*;
     use CellKind::{Date, DateTime, Time};
+
+    #[test]
+    fn tz_offset_with_multibyte_text_does_not_panic() {
+        // 부호 뒤 4바이트가 숫자가 아닌 글(한글 3바이트 + 1) — 패닉 없이 "형식 아님".
+        assert_eq!(parse_tz("2024-01-02 10:00:00 +한a"), None);
+        assert_eq!(parse_tz("2024-01-02 10:00:00 -a한"), None);
+        assert!(parse_tz("2024-01-02 10:00:00 +0900").is_some());
+    }
 
     #[test]
     fn time_zone_offsets() {

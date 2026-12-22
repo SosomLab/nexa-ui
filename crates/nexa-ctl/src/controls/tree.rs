@@ -837,7 +837,8 @@ impl TreeControl for TreeGrid {
     }
     fn hit_width(&self) -> i32 {
         if self.fit_columns {
-            (self.columns_width() - self.scroll_x).clamp(0, self.base.bounds.w)
+            // 폭이 음수일 수 있다(아주 좁은 창 · 최소화 직후의 0 크기) — `clamp(min > max)`는 패닉한다.
+            (self.columns_width() - self.scroll_x).clamp(0, self.base.bounds.w.max(0))
         } else {
             self.base.bounds.w
         }

@@ -352,14 +352,23 @@ impl IconService {
 #[must_use]
 pub fn resolve_alias(input: &str) -> Option<std::path::PathBuf> {
     let t = input.trim();
-    if t.len() < 6 || !t[..6].eq_ignore_ascii_case("shell:") {
-        return None;
-    }
-    let name = t[6..].trim();
+    // ★ 바이트 6이 문자 경계가 아닐 수 있다(`새 쿼리.sql` = 한글 3바이트) — `t[..6]`은 그때 패닉했다(12-22 Windows 저장 중 종료).
+    //   `get`은 경계가 아니면 `None` = 접두가 아님.
+    let name = match t.get(..6) {
+        Some(p) if p.eq_ignore_ascii_case("shell:") => t[6..].trim(),
+        _ => return None,
+    };
     if let Some(p) = imp::shell_alias(name) {
         return Some(p);
     }
     portable_alias(name)
+}
+
+/// Windows 알려진 폴더(`Desktop` · `Personal` · `Downloads` …)의 실제 경로 — 옮긴 폴더(다른 드라이브 · OneDrive)를 따른다.
+/// 다른 OS는 `None`(호출자 = [`crate::known_dir`]가 OS별 방식으로).
+#[must_use]
+pub fn known_folder(name: &str) -> Option<std::path::PathBuf> {
+    imp::shell_alias(name)
 }
 
 /// OS 공통 별칭 표(Windows에서도 셸이 모르는 이름의 폴백).
@@ -369,9 +378,12 @@ fn portable_alias(name: &str) -> Option<std::path::PathBuf> {
     let sub = |s: &str| Some(home.join(s));
     match n.as_str() {
         "home" | "profile" | "userprofile" => Some(home),
-        "desktop" => sub("Desktop"),
-        "personal" | "documents" | "my documents" => sub("Documents"),
-        "downloads" => sub("Downloads"),
+        // 현지화 · 옮긴 폴더를 따른다(Linux `~/다운로드` 등 · [`crate::known_dir`]) — 없으면 종전처럼 `홈/<영문 이름>`.
+        "desktop" => crate::known_dir(crate::PlaceKind::Desktop).or_else(|| sub("Desktop")),
+        "personal" | "documents" | "my documents" => {
+            crate::known_dir(crate::PlaceKind::Documents).or_else(|| sub("Documents"))
+        }
+        "downloads" => crate::known_dir(crate::PlaceKind::Downloads).or_else(|| sub("Downloads")),
         "startup" => {
             if cfg!(target_os = "macos") {
                 sub("Library/LaunchAgents")
@@ -1241,6 +1253,25 @@ pub fn explorer_path(path: &std::path::Path) -> String {
 mod explorer_path_tests {
     use super::explorer_path;
     use std::path::Path;
+
+    #[test]
+    fn alias_prefix_check_survives_multibyte_names() {
+        // 바이트 6이 글자 중간인 이름(한글 3바이트 · 이모지 4바이트) — 패닉 없이 "별칭 아님".
+        for name in [
+            "새 쿼리.sql",
+            "1월 보고서.sql",
+            "my쿼리.sql",
+            "a테스트.sql",
+            "보고서",
+            "ab😀cd.sql",
+            "쿼리",
+        ] {
+            assert_eq!(super::resolve_alias(name), None, "{name}");
+        }
+        // 접두는 그대로 알아본다(대소문자 무시 · 앞뒤 공백).
+        assert!(super::resolve_alias(" Shell:Downloads ").is_some());
+        assert_eq!(super::resolve_alias("shell:없는이름"), None);
+    }
 
     #[test]
     fn strips_verbatim_prefix_and_normalizes_slashes() {
