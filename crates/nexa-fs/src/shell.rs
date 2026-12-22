@@ -979,7 +979,8 @@ mod imp {
         }
         if is_dir {
             send1(ut, c"typeWithIdentifier:", nsstring("public.folder"))
-        } else if ext.is_empty() {
+        } else if ext.is_empty() || ext.contains('\0') {
+            // NUL이 든 글은 NSString이 못 된다(널) — 널을 넘기면 Objective-C 예외로 프로세스가 중단된다 → 일반 데이터로.
             send1(ut, c"typeWithIdentifier:", nsstring("public.data"))
         } else {
             send1(ut, c"typeWithFilenameExtension:", nsstring(ext))

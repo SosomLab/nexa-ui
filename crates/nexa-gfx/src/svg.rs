@@ -524,7 +524,8 @@ fn subpaths(op: &Op, sx: &dyn Fn(f32) -> f32, sy: &dyn Fn(f32) -> f32, scale: f3
     match op {
         Op::Rect { x, y, w, h, rx } => {
             let (l, t, w2, h2) = (sx(*x), sy(*y), w * scale, h * scale);
-            if w2 <= 0.0 || h2 <= 0.0 {
+            // NaN(`width="NaN"` 같은 파일)은 `<= 0.0`에 안 걸리고 아래 `clamp(0.0, NaN)`에서 패닉한다 → 함께 거른다.
+            if w2 <= 0.0 || h2 <= 0.0 || w2.is_nan() || h2.is_nan() {
                 return out;
             }
             let r = (rx * scale).clamp(0.0, w2.min(h2) / 2.0);
@@ -942,6 +943,20 @@ mod tests {
         RenderOpts {
             ink: Color::from_rgb(0, 0, 0),
             bg: Color::from_rgb(255, 255, 255),
+        }
+    }
+
+    /// ★ 12-22: 수치가 NaN · 무한대인 파일도 패닉 없이 그린다(종전 = `clamp(0.0, NaN)`).
+    #[test]
+    fn rect_with_nan_size_does_not_panic() {
+        for svg in [
+            r#"<svg viewBox="0 0 16 16"><rect x="1" y="1" width="NaN" height="NaN" rx="2"/></svg>"#,
+            r#"<svg viewBox="0 0 16 16"><rect x="NaN" y="1" width="8" height="inf" rx="NaN"/></svg>"#,
+            r#"<svg viewBox="0 0 NaN NaN"><rect x="1" y="1" width="8" height="8" rx="2"/></svg>"#,
+        ] {
+            if let Some(doc) = parse(svg) {
+                let _ = render_mask(&doc, 16, 16, None);
+            }
         }
     }
 
