@@ -1,0 +1,19 @@
+# nexa-tray — 시스템 트레이 아이콘(Windows 알림 영역 · macOS 메뉴 막대). ★ nexa 계열 공용(nexa-link DR-25 · 12-26).
+# 규칙: 외부 crate 0 · OS 분기(`cfg(target_os)`)는 이 크레이트 안에만 · FFI는 수동 extern(Windows user32/shell32/gdi32 ·
+#       macOS objc 런타임 + AppKit) · 미지원 OS는 `spawn` = `None`(조용히 흉내 내지 않는다) · 프로세스 생성 0.
+# 이식 원본: nexa-clip `crates/nclip-plat/src/tray.rs`(← nexa-beep `nbeep-plat/src/tray.rs`)의 공통 타입 · Windows 모듈 ·
+#       macOS 모듈의 호출 순서. 앱 고유 부분(최근 항목 · 전역 단축키 · 풍선 알림 · 세션 종료)은 가져오지 않았다.
+[package]
+name = "nexa-tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Nexa UI 시스템 트레이 — 아이콘 · 툴팁 · 메뉴 (의존 0 · Windows · macOS · 그 밖 OS = 없음)"
+
+[lints]
+workspace = true
+
+[dependencies]
