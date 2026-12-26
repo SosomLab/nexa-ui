@@ -4,6 +4,9 @@
 
 | 브랜치 | 생성 | 병합 | 커밋 | 요약 |
 |---|---|---|---|---|
+| fix/nexa-tray-premul | 2026-12-26 | 2026-12-26 → main ff(삭제) · **a457de8** | 1(+기록) | 289차 nexa-tray macOS 아이콘 알파(수정 · CONSUMER-CHANGES 289) |
+| feat/nexa-tray-shown | 2026-12-26 | 2026-12-26 → main ff(삭제) · **1421516** | 1(+기록) | 288차 nexa-tray `is_shown`(추가 · CONSUMER-CHANGES 288) |
+| feat/nexa-tray | 2026-12-26 | 2026-12-26 → main ff(삭제) · **0cefc2e** | 1(+기록) | 287차 nexa-tray 신규(시스템 트레이 · Windows · macOS · 의존 0 · nexa-link DR-25 · CONSUMER-CHANGES 287) |
 | feat/block-comment-frame | 2026-12-08 | 2026-12-08 → main ff(삭제) · **db98574** | 1 | nexa-ctl 블록 주석 토글 = 빈 줄에서 시작해 빈 줄에서 끝나는 선택은 표식을 그 빈 줄에 홀로(nexa-sql T-564 · CONSUMER-CHANGES 278) · 미push |
 | deco-layers | 2026-12-06 | 2026-12-06 → main ff(삭제) · **52c5d57** | 1 | nexa-ctl 장식 층(`edit/deco.rs` · `LineChange` 글자 좌표 · `TextBox::set_decorations` · nexa-sql T-166 ② · docs/131 · CONSUMER-CHANGES 277) |
 | feat/invisible-codes | 2026-12-02 | 2026-12-02 → main ff(삭제) · **d8ab1de** | 1 | nexa-gfx · nexa-ctl 보이지 않는 글자 코드 그리기(nexa-sql T-544 · D-575 · CONSUMER-CHANGES 276) · 미push |

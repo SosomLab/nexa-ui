@@ -126,6 +126,10 @@ name = "nexa-sys"
 version = "0.1.0"
 
 [[package]]
+name = "nexa-tray"
+version = "0.1.0"
+
+[[package]]
 name = "owned_ttf_parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

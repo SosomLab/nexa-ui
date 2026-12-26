@@ -15,6 +15,7 @@ members = [
   "crates/nexa-grid",  # 가상 행 그리드 엔진 — dir2 rows/columns 이식 · VirtualRows<RowSource> (의존: nexa-ctl · docs/21 G-1)
   "crates/nexa-explorer", # 파일 탐색기 위젯(PathBar·InfoDock·OverlayBars) — dir2 이식 (의존: nexa-ctl · nexa-grid)
   "crates/nexa-sys",   # OS 신호 — 배터리·원격 세션·동작 줄이기·CPU 코어 수 (의존 0 · 수동 FFI · nexa-sql D-60)
+  "crates/nexa-tray",  # 시스템 트레이 — 아이콘·툴팁·메뉴 (의존 0 · 수동 FFI · Windows·macOS · nexa-link DR-25)
 ]
 
 [workspace.package]
