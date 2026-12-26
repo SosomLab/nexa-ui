@@ -79,6 +79,9 @@ const SEP_H: i32 = 7;
 const LABEL_PAD: i32 = 12;
 const POPUP_PAD: i32 = 4;
 const POPUP_MIN_W: i32 = 160;
+/// 스크롤되는 패널의 "더 있음" 띠 높이 · 띠를 한 번 눌렀을 때 넘기는 행 수([`super::ContextMenu`]와 같은 값).
+const MORE_H: i32 = 14;
+const MORE_STEP: i32 = 3;
 
 /// 메뉴바 컨트롤.
 #[derive(Debug)]
@@ -116,6 +119,13 @@ pub struct MenuBar {
     measured_sc: RefCell<Vec<i32>>,
     /// ↑/↓ 순환 이동 끔(156차 · 기본 false = 순환).
     no_wrap: bool,
+    /// 표면보다 긴 패널의 스크롤 위치(px · 0 = 처음 · T-578) — 본 팝업 · 하위 메뉴. 읽을 때는 [`Self::main_off`] ·
+    /// [`Self::sub_off`]로 범위 안에 맞춘 값을 쓴다(표면 크기가 바뀌어도 넘치지 않게).
+    scroll: i32,
+    sub_scroll: i32,
+    /// 마지막 커서 자리(휠이 어느 패널 것인지 · 스크롤 뒤 다시 hover) · 휠 누적(120 = 한 행 · 트랙패드의 잔 delta를 모은다).
+    last_pos: Option<Point>,
+    wheel_acc: i32,
 }
 
 impl MenuBar {
@@ -141,6 +151,10 @@ impl MenuBar {
             radios: HashSet::new(),
             measured_sc: RefCell::new(Vec::new()),
             no_wrap: false,
+            scroll: 0,
+            sub_scroll: 0,
+            last_pos: None,
+            wheel_acc: 0,
         }
     }
 
@@ -414,7 +428,7 @@ impl MenuBar {
         };
         let lr = self.label_rect(i);
         let m = &self.menus[i];
-        let h: i32 = m.entries.iter().map(|e| self.entry_h(e)).sum::<i32>() + self.s(POPUP_PAD) * 2;
+        let h = self.entries_h(&m.entries);
         let cached = self.measured.borrow().1.get(i).copied();
         let content_w = cached.unwrap_or_else(|| {
             m.entries
@@ -434,14 +448,167 @@ impl MenuBar {
                 .map(|(sw, _)| (sw, crate::geom::UNBOUNDED)),
             None,
         );
-        crate::geom::place_dropdown(head, (w, h), 0, host)
+        let r = crate::geom::place_dropdown(head, (w, h), 0, host);
+        // 표면 아래로 넘치면 높이만 줄인다 — 넘친 항목은 스크롤로(T-578).
+        Rect::new(r.x, r.y, r.w, self.fit_h(r.y, r.h))
     }
 
-    /// 부모 팝업 안 행 `k`의 사각형.
+    /// 패널 내용 전체 높이(위아래 여백 포함).
+    fn entries_h(&self, v: &[MenuEntry]) -> i32 {
+        v.iter().map(|e| self.entry_h(e)).sum::<i32>() + self.s(POPUP_PAD) * 2
+    }
+
+    /// 위쪽이 `y`인 패널이 쓸 수 있는 높이 — 표면 아래 끝까지(표면을 모르면 내용 그대로 · 하한 = 항목 셋).
+    fn fit_h(&self, y: i32, full: i32) -> i32 {
+        match self.surface.get() {
+            Some((_, sh)) if sh > 0 => {
+                let floor = (self.s(ITEM_H) * 3 + self.s(POPUP_PAD) * 2).min(full);
+                full.min((sh - y).max(floor))
+            }
+            _ => full,
+        }
+    }
+
+    /// 본 팝업의 스크롤 위치(범위 안으로 맞춘 값 · 넘치지 않으면 0).
+    fn main_off(&self) -> i32 {
+        let Some(i) = self.open else {
+            return 0;
+        };
+        let range = self.entries_h(&self.menus[i].entries) - self.popup_rect().h;
+        self.scroll.clamp(0, range.max(0))
+    }
+
+    /// 하위 메뉴의 스크롤 위치(범위 안으로 맞춘 값).
+    fn sub_off(&self) -> i32 {
+        let Some(v) = self.sub_entries() else {
+            return 0;
+        };
+        let range = self.entries_h(v) - self.sub_rect().h;
+        self.sub_scroll.clamp(0, range.max(0))
+    }
+
+    /// 높이 `r.h`인 패널(내용 `full` · 스크롤 `off`)의 "더 있음" 띠 위인가 — `Some(true)` = 위쪽 띠 · 가려진 쪽에만 띠가 있다.
+    fn more_at(&self, r: Rect, full: i32, off: i32, y: i32) -> Option<bool> {
+        let bh = self.s(MORE_H);
+        if off > 0 && y >= r.y && y < r.y + bh {
+            Some(true)
+        } else if off < full - r.h && y >= r.bottom() - bh && y < r.bottom() {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// 패널 `r` 안의 세로 좌표 → 항목 index(스크롤 반영 · "더 있음" 띠 위는 항목이 아니다).
+    fn row_at(&self, r: Rect, v: &[MenuEntry], off: i32, y: i32) -> Option<usize> {
+        if self.more_at(r, self.entries_h(v), off, y).is_some() {
+            return None;
+        }
+        let mut cy = r.y + self.s(POPUP_PAD) - off;
+        for (k, e) in v.iter().enumerate() {
+            let h = self.entry_h(e);
+            if y >= cy && y < cy + h {
+                return Some(k);
+            }
+            cy += h;
+        }
+        None
+    }
+
+    /// 행 `k`가 띠에 가리지 않고 온전히 보이는 스크롤 위치(순수 · 이미 보이면 `off` 그대로).
+    fn reveal(&self, v: &[MenuEntry], k: usize, view_h: i32, off: i32) -> i32 {
+        let range = self.entries_h(v) - view_h;
+        if range <= 0 || k >= v.len() {
+            return 0;
+        }
+        let top = self.s(POPUP_PAD) + v[..k].iter().map(|e| self.entry_h(e)).sum::<i32>();
+        let bottom = top + self.entry_h(&v[k]);
+        let band = self.s(MORE_H);
+        let mut o = off;
+        if top - band < o {
+            o = top - band;
+        }
+        if bottom + band > o + view_h {
+            o = bottom + band - view_h;
+        }
+        o.clamp(0, range)
+    }
+
+    /// 키로 옮긴 hover 항목이 보이게 본 팝업을 스크롤한다.
+    fn reveal_item(&mut self) {
+        if let (Some(i), Some(k)) = (self.open, self.hover_item) {
+            let h = self.popup_rect().h;
+            self.scroll = self.reveal(&self.menus[i].entries, k, h, self.main_off());
+        }
+    }
+
+    /// 키로 옮긴 hover 항목이 보이게 하위 메뉴를 스크롤한다.
+    fn reveal_sub(&mut self) {
+        if let Some(k) = self.hover_sub {
+            let h = self.sub_rect().h;
+            let off = self.sub_off();
+            if let Some(o) = self.sub_entries().map(|v| self.reveal(v, k, h, off)) {
+                self.sub_scroll = o;
+            }
+        }
+    }
+
+    /// 좌표가 패널의 "더 있음" 띠 위인가 — `(하위 메뉴인가, 위쪽 띠인가)` · 하위 메뉴가 본 팝업을 덮은 자리는 하위 것.
+    fn band_at(&self, x: i32, y: i32) -> Option<(bool, bool)> {
+        let i = self.open?;
+        let p = Point { x, y };
+        if let Some(v) = self.sub_entries() {
+            let r = self.sub_rect();
+            if r.contains(p) {
+                return self
+                    .more_at(r, self.entries_h(v), self.sub_off(), y)
+                    .map(|up| (true, up));
+            }
+        }
+        let r = self.popup_rect();
+        if !r.contains(p) {
+            return None;
+        }
+        self.more_at(
+            r,
+            self.entries_h(&self.menus[i].entries),
+            self.main_off(),
+            y,
+        )
+        .map(|up| (false, up))
+    }
+
+    /// 패널을 `px`만큼 스크롤(음수 = 위) — 본 팝업이 움직이면 하위 메뉴는 접는다(부모 행이 옮겨 간다) · 커서 아래 행을 다시 hover.
+    fn scroll_by(&mut self, sub: bool, px: i32, inv: &mut Invalidations) {
+        if sub {
+            let was = self.sub_off();
+            self.sub_scroll = was + px;
+            self.sub_scroll = self.sub_off();
+            if self.sub_scroll != was {
+                if let Some(p) = self.last_pos {
+                    self.hover_sub = self.sub_entry_at(p.x, p.y);
+                }
+                inv.push(self.sub_rect());
+            }
+        } else {
+            let was = self.main_off();
+            self.scroll = was + px;
+            self.scroll = self.main_off();
+            if self.scroll != was {
+                self.close_sub(inv);
+                if let Some(p) = self.last_pos {
+                    self.hover_item = self.entry_at(p.x, p.y);
+                }
+                inv.push(self.popup_rect());
+            }
+        }
+    }
+
+    /// 부모 팝업 안 행 `k`의 사각형(스크롤 반영 — 가려진 행은 팝업 밖 좌표가 나온다).
     fn entry_rect(&self, k: usize) -> Option<Rect> {
         let i = self.open?;
         let pop = self.popup_rect();
-        let mut cy = pop.y + self.s(POPUP_PAD);
+        let mut cy = pop.y + self.s(POPUP_PAD) - self.main_off();
         for (j, e) in self.menus[i].entries.iter().enumerate() {
             let h = self.entry_h(e);
             if j == k {
@@ -482,11 +649,14 @@ impl MenuBar {
                 .unwrap_or(0)
         });
         let w = (content_w + self.s(LEADING_ICON) + self.s(34)).max(self.s(POPUP_MIN_W));
-        let h: i32 = v.iter().map(|e| self.entry_h(e)).sum::<i32>() + self.s(POPUP_PAD) * 2;
+        let h = self.entries_h(v);
         let r = Rect::new(row.right() - self.s(2), row.y - self.s(POPUP_PAD), w, h);
         match self.surface.get() {
             Some((sw, sh)) if sw > 0 && sh > 0 => {
                 let host = Rect::new(0, 0, sw, sh);
+                // 표면보다 길면 표면 높이까지만 — 넘친 항목은 스크롤로(T-578).
+                let h = h.min(sh);
+                let r = Rect::new(r.x, r.y, w, h);
                 // 오른쪽에 못 들어가면 부모 왼쪽으로 · 그래도 안 되면 밀어 넣기.
                 let r = if r.right() > host.right() && row.x - w >= host.x {
                     Rect::new(row.x - w + self.s(2), r.y, w, h)
@@ -506,21 +676,14 @@ impl MenuBar {
         if !r.contains(Point { x, y }) {
             return None;
         }
-        let mut cy = r.y + self.s(POPUP_PAD);
-        for (k, e) in v.iter().enumerate() {
-            let h = self.entry_h(e);
-            if y >= cy && y < cy + h {
-                return Some(k);
-            }
-            cy += h;
-        }
-        None
+        self.row_at(r, v, self.sub_off(), y)
     }
 
     fn open_sub(&mut self, k: usize, inv: &mut Invalidations) {
         if self.sub_open != Some(k) {
             self.sub_open = Some(k);
             self.hover_sub = None;
+            self.sub_scroll = 0;
             inv.push(self.popup_rect().union(&self.sub_rect()));
         }
     }
@@ -530,6 +693,7 @@ impl MenuBar {
             inv.push(self.popup_rect().union(&self.sub_rect()));
             self.sub_open = None;
             self.hover_sub = None;
+            self.sub_scroll = 0;
         }
     }
 
@@ -566,15 +730,7 @@ impl MenuBar {
         if !pop.contains(Point { x, y }) {
             return None;
         }
-        let mut cy = pop.y + self.s(POPUP_PAD);
-        for (k, e) in self.menus[i].entries.iter().enumerate() {
-            let h = self.entry_h(e);
-            if y >= cy && y < cy + h {
-                return Some(k);
-            }
-            cy += h;
-        }
-        None
+        self.row_at(pop, &self.menus[i].entries, self.main_off(), y)
     }
 
     fn pick(&mut self, entry: usize, inv: &mut Invalidations) {
@@ -599,7 +755,15 @@ impl MenuBar {
         self.hover_item = None;
         self.sub_open = None;
         self.hover_sub = None;
+        self.reset_scroll();
         inv.push(self.base.bounds);
+    }
+
+    /// 스크롤 상태를 처음으로(메뉴를 열고 닫을 때).
+    fn reset_scroll(&mut self) {
+        self.scroll = 0;
+        self.sub_scroll = 0;
+        self.wheel_acc = 0;
     }
 
     /// 열린 드롭다운 닫기(호스트: 우클릭 메뉴와 배타 · nexa-sql 09-22).
@@ -608,6 +772,7 @@ impl MenuBar {
         self.hover_item = None;
         self.sub_open = None;
         self.hover_sub = None;
+        self.reset_scroll();
     }
 
     fn open_menu(&mut self, i: usize, inv: &mut Invalidations) {
@@ -616,6 +781,7 @@ impl MenuBar {
         self.hover_item = None;
         self.sub_open = None;
         self.hover_sub = None;
+        self.reset_scroll();
         inv.push(self.base.bounds);
     }
 
@@ -699,6 +865,12 @@ impl Widget for MenuBar {
                     return;
                 }
                 if self.open.is_some() {
+                    // "더 있음" 띠 = 그쪽으로 몇 행 넘긴다(닫지 않는다 · T-578).
+                    if let Some((sub, up)) = self.band_at(x, y) {
+                        let step = self.s(ITEM_H) * MORE_STEP;
+                        self.scroll_by(sub, if up { -step } else { step }, inv);
+                        return;
+                    }
                     if let Some(k) = self.sub_entry_at(x, y) {
                         self.pressed_entry = Some((true, k));
                     } else if let Some(k) = self.entry_at(x, y) {
@@ -735,6 +907,7 @@ impl Widget for MenuBar {
                 }
             }
             InputEvent::MouseMove { x, y } => {
+                self.last_pos = Some(Point { x, y });
                 if self.open.is_some() {
                     // 열림 중 다른 라벨 hover = 그 메뉴로 전환(표준 메뉴바 동작).
                     if let Some(i) = self.label_at(x, y) {
@@ -784,10 +957,12 @@ impl Widget for MenuBar {
                     Key::Escape | Key::Left => self.close_sub(inv),
                     Key::Down => {
                         self.hover_sub = self.step_sub(self.hover_sub, true);
+                        self.reveal_sub();
                         inv.push(self.sub_rect());
                     }
                     Key::Up => {
                         self.hover_sub = self.step_sub(self.hover_sub, false);
+                        self.reveal_sub();
                         inv.push(self.sub_rect());
                     }
                     Key::Enter | Key::Space => {
@@ -802,10 +977,12 @@ impl Widget for MenuBar {
                 Key::Escape => self.close(inv),
                 Key::Down => {
                     self.hover_item = self.step_item(self.hover_item, true);
+                    self.reveal_item();
                     inv.push(self.popup_rect());
                 }
                 Key::Up => {
                     self.hover_item = self.step_item(self.hover_item, false);
+                    self.reveal_item();
                     inv.push(self.popup_rect());
                 }
                 Key::Right
@@ -840,6 +1017,24 @@ impl Widget for MenuBar {
                 }
                 _ => {}
             },
+            // 휠 = 커서 아래 패널을 스크롤(120 = 한 행 · 음수 = 아래 · 0 = 무시) — 커서 자리를 모르면 본 팝업 · 두 패널 밖이면
+            // 아무것도 안 한다(T-578 · 넘치지 않는 패널은 범위가 0이라 움직이지 않는다).
+            InputEvent::Wheel { delta } if self.open.is_some() => {
+                let in_sub = self.sub_open.is_some()
+                    && self.last_pos.is_some_and(|p| self.sub_rect().contains(p));
+                let in_main = match self.last_pos {
+                    Some(p) => self.popup_rect().contains(p),
+                    None => true,
+                };
+                if delta != 0 && (in_sub || in_main) {
+                    let acc = self.wheel_acc + delta * self.s(ITEM_H);
+                    let px = acc / 120;
+                    self.wheel_acc = acc - px * 120;
+                    if px != 0 {
+                        self.scroll_by(in_sub, -px, inv);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -910,8 +1105,6 @@ impl Widget for MenuBar {
                 });
             *self.sub_measured.borrow_mut() = Some(((i, k), w));
         }
-        // 텍스트 세로 중앙 = 실측 높이(고정 16 근사 폐기 — 08-09).
-        let th = ctx.text_height();
         // 최상위 라벨들 — 평평한 텍스트, 열림 = 선택색 / hover = 옅은 배경(Windows 스타일).
         for (i, d) in self.menus.iter().enumerate() {
             let lr = self.label_rect(i);
@@ -929,10 +1122,18 @@ impl Widget for MenuBar {
         // 드롭다운 — 직각에 가까운 패널(1px 테두리), 항목 전체폭 하이라이트 · 하위 메뉴는 그 뒤에(위에 덮이게).
         if let Some(i) = self.open {
             let pop = self.popup_rect();
-            self.paint_panel(ctx, theme, pop, &self.menus[i].entries, self.hover_item, th);
+            let off = self.main_off();
+            self.paint_panel(
+                ctx,
+                theme,
+                pop,
+                &self.menus[i].entries,
+                self.hover_item,
+                off,
+            );
             if let Some(v) = self.sub_entries() {
                 let sr = self.sub_rect();
-                self.paint_panel(ctx, theme, sr, v, self.hover_sub, th);
+                self.paint_panel(ctx, theme, sr, v, self.hover_sub, self.sub_off());
             }
         }
     }
@@ -947,13 +1148,27 @@ impl MenuBar {
         pop: Rect,
         entries: &[MenuEntry],
         hover: Option<usize>,
-        th: i32,
+        off: i32,
     ) {
+        // 텍스트 세로 중앙 = 실측 높이(고정 16 근사 폐기 — 08-09).
+        let th = ctx.text_height();
         ctx.fill_rect(pop, theme.chrome_bg);
         ctx.stroke_round_rect(pop, self.s(2), theme.border, 1.0);
-        let mut y = pop.y + self.s(POPUP_PAD);
+        // 표면보다 긴 패널 = 테두리 안쪽으로 클립하고 `off`만큼 올려 그린다(T-578).
+        let full = self.entries_h(entries);
+        let scrollable = full > pop.h;
+        let view = Rect::new(pop.x + 1, pop.y + 1, pop.w - 2, pop.h - 2);
+        if scrollable {
+            ctx.push_clip(view);
+        }
+        let mut next_y = pop.y + self.s(POPUP_PAD) - off;
         for (k, e) in entries.iter().enumerate() {
             let h = self.entry_h(e);
+            let y = next_y;
+            next_y += h;
+            if y + h <= pop.y || y >= pop.bottom() {
+                continue; // 보이지 않는 행
+            }
             match e {
                 MenuEntry::Separator => {
                     ctx.fill_rect(
@@ -1032,7 +1247,32 @@ impl MenuBar {
                     }
                 }
             }
-            y += h;
+        }
+        if scrollable {
+            ctx.pop_clip();
+            // 더 있음 표시 — 가려진 쪽 끝에 바탕색 띠 + ∧/∨(끝에 닿으면 사라진다 · [`super::ContextMenu`]와 같은 모양).
+            let bh = self.s(MORE_H);
+            let half = self.s(4);
+            let cx = view.x + view.w / 2;
+            for (on, band_y, dir) in [
+                (off > 0, view.y, -1),
+                (off < full - pop.h, view.bottom() - bh, 1),
+            ] {
+                if !on {
+                    continue;
+                }
+                ctx.fill_rect_alpha(Rect::new(view.x, band_y, view.w, bh), theme.chrome_bg, 0.9);
+                let cy = band_y + bh / 2;
+                ctx.polyline(
+                    &[
+                        (cx - half, cy - dir * half / 2),
+                        (cx, cy + dir * half / 2),
+                        (cx + half, cy - dir * half / 2),
+                    ],
+                    theme.text_dim,
+                    (self.s(3) as f32 / 2.0).max(1.5),
+                );
+            }
         }
     }
 }
@@ -1460,5 +1700,115 @@ mod sub_tests {
             (free.y, free.w, free.h),
             "세로·크기는 그대로"
         );
+    }
+
+    fn down(p: Point) -> InputEvent {
+        InputEvent::MouseDown {
+            x: p.x,
+            y: p.y,
+            shift: false,
+            primary: false,
+        }
+    }
+
+    /// 항목 20개짜리 메뉴를 높이 200 표면에서 연다.
+    fn long_bar() -> (MenuBar, Invalidations) {
+        let entries: Vec<MenuEntry> = (0..20)
+            .map(|n| MenuEntry::Item(ComboItem::new(format!("i{n}"), format!("Item {n}"))))
+            .collect();
+        let mut m = MenuBar::new(vec![MenuDef::new("보기", entries)]);
+        let mut inv = Invalidations::default();
+        m.set_bounds(Rect::new(0, 0, 400, 28), &mut inv);
+        m.surface.set(Some((800, 200)));
+        m.open_menu_index(0, &mut inv);
+        (m, inv)
+    }
+
+    /// 표면보다 긴 메뉴(T-578): 높이는 표면 끝까지 · 휠 한 칸 = 한 행 · "더 있음" 띠는 항목이 아니고 누르면 넘긴다(닫지 않는다).
+    #[test]
+    fn long_menu_is_cut_to_the_surface_and_scrolls() {
+        let (mut m, mut inv) = long_bar();
+        let pop = m.popup_rect();
+        assert_eq!((pop.y, pop.bottom()), (28, 200), "막대 아래 ~ 표면 끝");
+        assert!(m.entries_h(&m.menus[0].entries) > pop.h);
+        assert_eq!(
+            m.entry_at(pop.x + 5, pop.y + 6),
+            Some(0),
+            "처음엔 위 띠 없음"
+        );
+        assert_eq!(m.entry_at(pop.x + 5, pop.bottom() - 2), None, "아래 띠");
+        m.on_event(&InputEvent::Wheel { delta: -120 }, &mut inv);
+        assert_eq!(m.main_off(), ITEM_H);
+        assert_eq!(m.entry_at(pop.x + 5, pop.y + 6), None, "이제 위 띠");
+        m.on_event(&InputEvent::Wheel { delta: 0 }, &mut inv);
+        m.on_event(&InputEvent::Wheel { delta: 120 }, &mut inv);
+        m.on_event(&InputEvent::Wheel { delta: 120 }, &mut inv);
+        assert_eq!(m.main_off(), 0, "처음에서 멈춘다");
+        m.on_event(
+            &down(Point {
+                x: pop.x + 5,
+                y: pop.bottom() - 2,
+            }),
+            &mut inv,
+        );
+        assert!(m.is_open(), "띠를 눌러도 닫히지 않는다");
+        assert_eq!(m.main_off(), ITEM_H * MORE_STEP);
+    }
+
+    /// ↓로 끝까지 가면 마지막 항목이 온전히 보이고 그 자리를 눌러 고를 수 있다 · 다시 열면 처음부터.
+    #[test]
+    fn keyboard_reaches_the_last_entry_of_a_long_menu() {
+        let (mut m, mut inv) = long_bar();
+        m.set_wrap_around(false);
+        let pop = m.popup_rect();
+        for _ in 0..25 {
+            m.on_event(&key(Key::Down), &mut inv);
+        }
+        assert_eq!(m.hover_item, Some(19));
+        assert_eq!(m.main_off(), m.entries_h(&m.menus[0].entries) - pop.h);
+        let last = m.entry_rect(19).unwrap();
+        assert!(
+            last.y >= pop.y && last.bottom() <= pop.bottom(),
+            "온전히 보임"
+        );
+        m.on_event(&key(Key::Up), &mut inv);
+        let prev = m.entry_rect(18).unwrap();
+        assert!(prev.y >= pop.y && prev.bottom() <= pop.bottom());
+        let c = center(last);
+        m.on_event(&down(c), &mut inv);
+        m.on_event(&InputEvent::MouseUp { x: c.x, y: c.y }, &mut inv);
+        assert_eq!(m.take_picked().as_deref(), Some("i19"));
+        m.open_menu_index(0, &mut inv);
+        assert_eq!(m.main_off(), 0);
+    }
+
+    /// 표면보다 긴 하위 메뉴도 표면 높이로 줄고 커서가 그 위에 있을 때 휠로 스크롤된다 · 본 팝업은 그대로.
+    #[test]
+    fn long_sub_menu_scrolls_under_the_cursor() {
+        let sub: Vec<MenuEntry> = (0..20)
+            .map(|n| MenuEntry::Item(ComboItem::new(format!("s{n}"), format!("Sub {n}"))))
+            .collect();
+        let mut m = MenuBar::new(vec![MenuDef::new(
+            "편집",
+            vec![
+                MenuEntry::Item(ComboItem::new("undo", "Undo")),
+                MenuEntry::sub("Line", sub),
+            ],
+        )]);
+        let mut inv = Invalidations::default();
+        m.set_bounds(Rect::new(0, 0, 400, 28), &mut inv);
+        m.surface.set(Some((800, 200)));
+        m.open_menu_index(0, &mut inv);
+        m.on_event(&mv(center(m.entry_rect(1).unwrap())), &mut inv);
+        let sr = m.sub_rect();
+        assert_eq!((sr.y, sr.h), (0, 200), "표면 높이까지");
+        m.on_event(&mv(center(sr)), &mut inv);
+        m.on_event(&InputEvent::Wheel { delta: -240 }, &mut inv);
+        assert_eq!((m.sub_off(), m.main_off()), (ITEM_H * 2, 0));
+        assert!(m.sub_open.is_some(), "하위 메뉴는 열린 채");
+        // 두 패널 밖에서는 움직이지 않는다.
+        m.on_event(&mv(Point { x: 790, y: 190 }), &mut inv);
+        m.on_event(&InputEvent::Wheel { delta: -240 }, &mut inv);
+        assert_eq!(m.sub_off(), ITEM_H * 2);
     }
 }
