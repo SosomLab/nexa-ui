@@ -133,6 +133,20 @@ fn bgra(rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(any(target_os = "macos", test))]
+/// straight RGBA → 미리 곱한(premultiplied) RGBA. `NSBitmapImageRep`의 기본 형식은 미리 곱한 알파라, 그대로 넣으면
+/// 반투명한 가장자리가 밝게 뜬다.
+fn premultiplied(rgba: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rgba.len());
+    for p in rgba.chunks_exact(4) {
+        let a = u16::from(p[3]);
+        // (c × a + 127) / 255 — 반올림 · 결과는 255를 넘지 않는다.
+        let mul = |c: u8| u8::try_from((u16::from(c) * a + 127) / 255).unwrap_or(u8::MAX);
+        out.extend_from_slice(&[mul(p[0]), mul(p[1]), mul(p[2]), p[3]]);
+    }
+    out
+}
+
 #[cfg(any(windows, test))]
 /// 툴팁을 `NOTIFYICONDATAW.szTip`(128칸 · 마지막은 NUL)에 담는다. 대리 쌍의 가운데에서 자르지 않는다.
 fn tip_cells(tip: &str) -> [u16; 128] {
@@ -607,7 +621,7 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::{icon_ok, picked, OnEvent, TrayContent, TrayEvent, TrayItem};
+    use super::{icon_ok, picked, premultiplied, OnEvent, TrayContent, TrayEvent, TrayItem};
     use core::ffi::{c_char, c_void, CStr};
     use std::cell::RefCell;
     use std::sync::OnceLock;
@@ -841,8 +855,9 @@ mod imp {
             release(rep);
             return core::ptr::null_mut();
         }
-        // `icon_ok`가 길이 = side × side × 4를 보장했고, 표현도 같은 크기로 만들었다.
-        core::ptr::copy_nonoverlapping(c.rgba.as_ptr(), px, c.rgba.len());
+        // `icon_ok`가 길이 = side × side × 4를 보장했고, 표현도 같은 크기로 만들었다(미리 곱해도 길이는 같다).
+        let pre = premultiplied(&c.rgba);
+        core::ptr::copy_nonoverlapping(pre.as_ptr(), px, pre.len());
         let with_size: unsafe extern "C" fn(Id, Sel, NsSize) -> Id =
             std::mem::transmute(objc_msgSend as *const ());
         let img = with_size(
@@ -1058,6 +1073,14 @@ mod tests {
             side: 257,
             ..TrayContent::default()
         }));
+    }
+
+    #[test]
+    fn premultiplied_scales_colour_by_alpha_and_keeps_alpha() {
+        assert_eq!(
+            premultiplied(&[255, 128, 0, 255, 255, 128, 10, 0, 255, 100, 1, 128]),
+            [255, 128, 0, 255, 0, 0, 0, 0, 128, 50, 1, 128]
+        );
     }
 
     #[test]
