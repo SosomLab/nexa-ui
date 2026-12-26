@@ -384,6 +384,9 @@ const SUBPX: f32 = 3.0;
 
 /// GDI 전진 폭 캐시 — (face, em px, 문자) → px.
 type GdiAdvCache = HashMap<(u8, i32, char, bool), f32>;
+/// 전진 폭 캐시 상한(항목 수 · 글꼴 인스턴스마다) — 넘으면 비우고 다시 채운다(글리프 캐시와 같은 정책 · 항목 ≈ 17 B라 꽉 차도
+/// ≈ 0.5 MB · nexa-sql T-578 B7: 글꼴 크기 · 배율 · 굵게 조합이 늘어도 메모리가 제자리).
+pub const ADV_CACHE_MAX: usize = 16_384;
 /// (face, size 비트) → GDI face(패밀리 이름 후보들, em px) 또는 없음.
 type GdiFaceCache = HashMap<(u8, u32), Option<(Arc<[String]>, i32)>>;
 
@@ -617,6 +620,9 @@ impl Font {
             #[cfg(windows)]
             if let Some(g) = crate::gdi::glyph(&names, em_px, bold, ch) {
                 if let Ok(mut c) = self.gdi_adv.lock() {
+                    if c.len() >= ADV_CACHE_MAX {
+                        c.clear();
+                    }
                     c.insert(key, g.adv as f32);
                 }
                 return g.adv as f32;
@@ -625,6 +631,9 @@ impl Font {
             #[cfg(target_os = "macos")]
             if let Some(a) = crate::coretext::advance(&names, em_px, bold, ch) {
                 if let Ok(mut c) = self.gdi_adv.lock() {
+                    if c.len() >= ADV_CACHE_MAX {
+                        c.clear();
+                    }
                     c.insert(key, a);
                 }
                 return a;
@@ -664,6 +673,27 @@ impl Font {
     #[must_use]
     pub fn glyph_cache_len(&self) -> usize {
         self.cache.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
+    /// 전진 폭 캐시의 항목 수(진단·테스트 · 상한 = [`ADV_CACHE_MAX`]).
+    #[must_use]
+    pub fn adv_cache_len(&self) -> usize {
+        self.gdi_adv.lock().map(|c| c.len()).unwrap_or(0)
+    }
+
+    /// 글리프 비트맵 캐시와 전진 폭 캐시를 **표 용량까지** 놓는다(호스트의 유휴 메모리 회수용 — 다음 그리기에서 보이는 글자만 다시
+    /// 채운다 · 복제본끼리 공유하는 캐시라 한 번이면 된다). 놓은 양(바이트 어림)을 돌려준다.
+    pub fn trim_caches(&self) -> u64 {
+        let mut freed = self.glyph_cache_bytes();
+        if let Ok(mut c) = self.cache.lock() {
+            *c = HashMap::new();
+        }
+        if let Ok(mut c) = self.gdi_adv.lock() {
+            let entry = std::mem::size_of::<((u8, i32, char, bool), f32)>() + 1;
+            freed += (c.capacity() * entry) as u64;
+            *c = GdiAdvCache::new();
+        }
+        freed
     }
 
     /// 글자가 있는 face의 **인덱스**(캐시 키용).
