@@ -28,6 +28,8 @@ pub struct PositionDropdown {
     changed: Option<String>,
     /// 팝업이 넘지 못하는 아래 경계(창/목록 바닥 · 0 = 제한 없음) — 자리가 없으면 머리 **위로** 편다.
     max_bottom: i32,
+    /// paint가 배운 표면 크기(모르면 `None` — 그때는 `max_bottom`만 본다) · 팝업을 표면 안에 놓는 데 쓴다(T-578 A6).
+    surface: std::cell::Cell<Option<(i32, i32)>>,
 }
 
 impl Default for PositionDropdown {
@@ -48,6 +50,7 @@ impl PositionDropdown {
             open: false,
             changed: None,
             max_bottom: 0,
+            surface: std::cell::Cell::new(None),
         }
     }
 
@@ -84,27 +87,37 @@ impl PositionDropdown {
         self.open
     }
 
-    /// 팝업 영역(머리 바로 아래 · 그리드 + 여백).
+    /// 팝업 영역(그리드 + 여백) — 공용 드롭다운 규칙(T-578 A6): 머리 아래 → 넘치면 머리 위 → 밀어 넣기 · 가로도 표면 안으로.
+    /// 경계 = 호스트 하한(`max_bottom`)과 배운 표면 가운데 더 좁은 쪽 · 하나도 모르면 머리 아래 그대로.
     fn popup_rect(&self) -> Rect {
-        let b = self.base.bounds;
         let (gw, gh) = self.picker.preferred_size();
         let pad = self.s(POP_PAD);
-        let (w, h) = (gw + pad * 2, gh + pad * 2);
-        let below = b.bottom() + self.s(2);
-        let y = if self.max_bottom > 0 && below + h > self.max_bottom {
-            b.y - self.s(2) - h
-        } else {
-            below
-        };
-        Rect::new(b.x, y, w, h)
+        let host = crate::geom::dropdown_host(
+            self.surface.get(),
+            (self.max_bottom > 0).then_some(self.max_bottom),
+        );
+        crate::geom::place_dropdown(
+            self.base.bounds,
+            (gw + pad * 2, gh + pad * 2),
+            self.s(2),
+            host,
+        )
     }
 
-    fn place_picker(&mut self, inv: &mut Invalidations) {
+    /// 안쪽 그리드가 놓일 자리(팝업 안 여백만큼 들어간 곳).
+    fn picker_rect(&self) -> Rect {
         let p = self.popup_rect();
         let pad = self.s(POP_PAD);
         let (gw, gh) = self.picker.preferred_size();
-        self.picker
-            .set_bounds(Rect::new(p.x + pad, p.y + pad, gw, gh), inv);
+        Rect::new(p.x + pad, p.y + pad, gw, gh)
+    }
+
+    /// 그리드를 팝업 자리에 맞춘다 — 자리가 그대로면 아무것도 하지 않는다(사건마다 불러도 된다).
+    fn place_picker(&mut self, inv: &mut Invalidations) {
+        let r = self.picker_rect();
+        if self.picker.bounds() != r {
+            self.picker.set_bounds(r, inv);
+        }
     }
 
     fn close(&mut self, inv: &mut Invalidations) {
@@ -116,11 +129,18 @@ impl PositionDropdown {
         inv.push(self.base.bounds);
     }
 
+    fn learn_surface(&self, ctx: &dyn DrawCtx) {
+        if let Some(sz) = ctx.surface_size() {
+            self.surface.set(Some(sz));
+        }
+    }
+
     /// 팝업 페인트(맨 위 레이어) — 호스트가 다른 위젯을 다 그린 뒤 부른다.
     pub fn paint_popup(&self, ctx: &mut dyn DrawCtx, theme: &Theme) {
         if !self.open {
             return;
         }
+        self.learn_surface(ctx);
         let p = self.popup_rect();
         ctx.fill_round_rect(p, self.s(6), theme.panel_bg_alt);
         ctx.stroke_round_rect(p, self.s(6), theme.border, 1.0);
@@ -151,6 +171,10 @@ impl Widget for PositionDropdown {
     }
 
     fn on_event(&mut self, ev: &InputEvent, inv: &mut Invalidations) {
+        // 열린 뒤에 표면 크기나 하한이 바뀌었으면 그리드를 팝업 자리에 다시 맞춘다(판과 셀이 어긋난 채 눌리지 않게).
+        if self.open {
+            self.place_picker(inv);
+        }
         match *ev {
             InputEvent::MouseDown { x, y, .. } => {
                 let p = Point { x, y };
@@ -208,6 +232,7 @@ impl Widget for PositionDropdown {
     }
 
     fn paint(&self, ctx: &mut dyn DrawCtx, theme: &Theme) {
+        self.learn_surface(ctx);
         let b = self.base.bounds;
         if b.is_empty() {
             return;
@@ -315,6 +340,34 @@ mod tests {
             &mut inv,
         );
         assert_eq!(d.take_changed().as_deref(), Some("tl"));
+    }
+
+    /// 표면을 배우면 네 변 모두 표면 안(T-578 A6) — 오른쪽 끝·위쪽 끝·좁은 표면 · 그리드는 판을 따라간다.
+    #[test]
+    fn popup_stays_inside_the_learned_surface() {
+        let mut d = PositionDropdown::new("bl");
+        let mut inv = Invalidations::default();
+        d.surface.set(Some((400, 300)));
+        // 오른쪽 아래 구석: 위로 뒤집고 왼쪽으로 당긴다.
+        d.set_bounds(Rect::new(360, 270, 36, 26), &mut inv);
+        let p = d.popup_rect();
+        assert!(
+            p.right() <= 400 && p.bottom() <= 270 && p.x >= 0 && p.y >= 0,
+            "{p:?}"
+        );
+        // 위에도 아래에도 자리가 없으면 표면 안으로 밀어 넣는다(음수 y 금지).
+        d.surface.set(Some((400, 60)));
+        d.set_bounds(Rect::new(10, 20, 36, 26), &mut inv);
+        let p = d.popup_rect();
+        assert!(p.y >= 0, "{p:?}");
+        // 열린 뒤 표면이 바뀌면 다음 사건에서 그리드가 판 안으로 다시 맞춰진다.
+        d.surface.set(Some((400, 300)));
+        d.set_bounds(Rect::new(10, 10, 36, 26), &mut inv);
+        d.on_event(&click(20, 20), &mut inv);
+        assert!(d.is_open());
+        d.surface.set(Some((400, 60)));
+        d.on_event(&InputEvent::MouseMove { x: 1, y: 1 }, &mut inv);
+        assert_eq!(d.picker.bounds(), d.picker_rect());
     }
 
     #[test]

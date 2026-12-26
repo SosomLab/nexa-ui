@@ -425,7 +425,16 @@ impl MenuBar {
         });
         let w = (content_w + self.shortcut_col(i) + self.s(LEADING_ICON) + self.s(34))
             .max(self.s(POPUP_MIN_W));
-        Rect::new(lr.x, self.base.bounds.bottom(), w, h)
+        // 배치 = 공용 드롭다운 규칙(T-578 A6) — **가로만** 표면 안으로 당긴다. 세로는 늘 메뉴 막대 아래:
+        // 위로 넘기면 막대를 덮는데 사건은 막대 항목을 먼저 보므로 덮인 항목을 누를 수 없게 된다(창보다 긴 메뉴 = 스크롤의 몫).
+        let head = Rect::new(lr.x, self.base.bounds.y, lr.w, self.base.bounds.h);
+        let host = crate::geom::dropdown_host(
+            self.surface
+                .get()
+                .map(|(sw, _)| (sw, crate::geom::UNBOUNDED)),
+            None,
+        );
+        crate::geom::place_dropdown(head, (w, h), 0, host)
     }
 
     /// 부모 팝업 안 행 `k`의 사각형.
@@ -1432,5 +1441,24 @@ mod sub_tests {
         let sr = m.sub_rect();
         assert!(sr.right() <= pop.right() + 20, "표면 안");
         assert!(sr.x < pop.x + 4, "부모 왼쪽으로 뒤집힘");
+    }
+
+    /// 본 팝업도 표면 오른쪽을 넘지 않는다(T-578 A6) — 가로만 당기고 세로는 늘 막대 아래.
+    #[test]
+    fn main_popup_is_pulled_inside_a_narrow_surface() {
+        let (mut m, mut inv) = bar();
+        m.set_bounds(Rect::new(300, 0, 400, 28), &mut inv);
+        let row = m.entry_rect(1).unwrap();
+        m.on_event(&mv(center(row)), &mut inv);
+        let free = m.popup_rect();
+        assert_eq!(free.y, 28, "막대 바로 아래");
+        m.surface.set(Some((free.right() - 30, 40)));
+        let pop = m.popup_rect();
+        assert_eq!(pop.right(), free.right() - 30, "넘친 만큼만 왼쪽으로");
+        assert_eq!(
+            (pop.y, pop.w, pop.h),
+            (free.y, free.w, free.h),
+            "세로·크기는 그대로"
+        );
     }
 }

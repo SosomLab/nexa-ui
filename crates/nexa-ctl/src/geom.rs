@@ -156,6 +156,51 @@ pub fn place_popup_beside(anchor: Point, avoid: Rect, size: (i32, i32), host: Re
     Point { x: free.x, y }
 }
 
+/// ★ **드롭다운 배치**(콤보 · 위치 · 이미지 드롭다운 · 풀다운 공용 · nexa-sql T-578 A6): 머리(`head`)에 붙어 펴지는 목록.
+/// 세로 = 머리 아래(`gap` 띄움) → 안 들어가면 머리 **위** → 둘 다 안 되면 아래 자리에서 `host` 안으로 밀어 넣는다(그때만 머리를 가린다).
+/// 가로 = 머리 왼쪽 끝에 맞추고, 넘치는 만큼만 안으로 당긴다(반대쪽으로 통째로 넘기지 않는다 — 목록이 머리에서 떨어지지 않게).
+/// `host`를 모르는 변은 [`UNBOUNDED`]로 준다(그 변은 검사하지 않는 것과 같다).
+#[must_use]
+pub fn place_dropdown(head: Rect, size: (i32, i32), gap: i32, host: Rect) -> Rect {
+    let (w, h) = size;
+    let below = head.bottom() + gap;
+    let above = head.y - gap - h;
+    let y = if below + h <= host.bottom() {
+        below
+    } else if above >= host.y {
+        above
+    } else {
+        below.min(host.bottom() - h).max(host.y)
+    };
+    let x = head.x.min(host.right() - w).max(host.x);
+    Rect::new(x, y, w, h)
+}
+
+/// [`place_dropdown`]의 `host`에서 "모르는 변"을 뜻하는 길이(넘침 계산이 정수 범위를 벗어나지 않는 큰 값).
+pub const UNBOUNDED: i32 = i32::MAX / 4;
+
+/// 드롭다운의 `host` — 표면 크기(알면)와 호스트가 준 아래 경계(알면) 가운데 더 좁은 쪽. 모르는 변 = [`UNBOUNDED`].
+/// 왼쪽·위는 모르는 변이 없을 때만 0으로 막는다(경계를 하나도 모르면 종전처럼 머리 아래 그대로).
+#[must_use]
+pub fn dropdown_host(surface: Option<(i32, i32)>, max_bottom: Option<i32>) -> Rect {
+    let (sw, sh) = match surface {
+        Some((w, h)) if w > 0 && h > 0 => (Some(w), Some(h)),
+        _ => (None, None),
+    };
+    let bottom = match (sh, max_bottom) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let x = if sw.is_some() { 0 } else { -UNBOUNDED };
+    let y = if bottom.is_some() { 0 } else { -UNBOUNDED };
+    Rect::new(
+        x,
+        y,
+        sw.map_or(UNBOUNDED * 2, |w| w - x),
+        bottom.map_or(UNBOUNDED * 2, |b| b - y),
+    )
+}
+
 /// `r`을 `host` 안으로 **옮긴다**(크기는 그대로 · 넘친 쪽의 끝을 맞춘다 · `host`보다 크면 시작을 맞춘다) — 이미 놓인 팝업의 안전망.
 #[must_use]
 pub fn nudge_into(r: Rect, host: Rect) -> Rect {
@@ -245,6 +290,60 @@ mod popup_tests {
         );
 
         let endless = Rect::new(0, 0, i32::MAX / 2, i32::MAX / 2);
+
+        // 드롭다운: 아래 → 위 → 밀어 넣기 · 가로는 넘치는 만큼만 당긴다 · 모르는 변은 검사하지 않는다.
+        let head = Rect::new(100, 100, 80, 24);
+        assert_eq!(
+            place_dropdown(head, (120, 200), 2, host),
+            Rect::new(100, 126, 120, 200)
+        );
+        let low_head = Rect::new(100, 500, 80, 24);
+        assert_eq!(
+            place_dropdown(low_head, (120, 200), 2, host),
+            Rect::new(100, 298, 120, 200),
+            "아래에 자리가 없으면 머리 위(틈 2)"
+        );
+        let mid_head = Rect::new(100, 290, 80, 24);
+        assert_eq!(
+            place_dropdown(mid_head, (120, 400), 2, host).bottom(),
+            600,
+            "위·아래 모두 안 되면 아래 끝을 맞춘다"
+        );
+        assert_eq!(
+            place_dropdown(mid_head, (120, 900), 2, host).y,
+            0,
+            "host보다 크면 시작을 맞춘다"
+        );
+        let right_head = Rect::new(760, 100, 30, 24);
+        assert_eq!(
+            place_dropdown(right_head, (120, 200), 2, host).x,
+            680,
+            "오른쪽은 넘치는 만큼만 당긴다(머리 왼쪽으로 통째로 넘기지 않는다)"
+        );
+        assert_eq!(
+            place_dropdown(Rect::new(-30, 100, 80, 24), (120, 50), 2, host).x,
+            0
+        );
+        // 경계를 모르면 머리 아래 그대로(음수 좌표도 건드리지 않는다).
+        let free = dropdown_host(None, None);
+        assert_eq!(
+            place_dropdown(Rect::new(-30, 5000, 80, 24), (120, 900), 2, free),
+            Rect::new(-30, 5026, 120, 900)
+        );
+        // 아래 경계만 알면 세로만 뒤집고 가로는 그대로.
+        let only_bottom = dropdown_host(None, Some(540));
+        assert_eq!(
+            place_dropdown(Rect::new(900, 500, 80, 24), (120, 200), 2, only_bottom),
+            Rect::new(900, 298, 120, 200)
+        );
+        // 표면과 호스트 하한 가운데 더 위쪽 · 크기 0 표면은 모르는 것으로.
+        assert_eq!(
+            dropdown_host(Some((800, 600)), Some(540)),
+            Rect::new(0, 0, 800, 540)
+        );
+        assert_eq!(dropdown_host(Some((800, 600)), Some(900)), host);
+        assert_eq!(dropdown_host(Some((0, 0)), None), free);
+
         assert_eq!(popup_host(endless, Some((800, 600))), host);
         assert_eq!(popup_host(endless, None), endless);
         assert_eq!(popup_host(sub, Some((800, 600))), sub);

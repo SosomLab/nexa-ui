@@ -324,32 +324,20 @@ pub trait ComboControl: Control {
         if extra > 0 {
             h += self.s(SEP_H) + extra * self.s(ROW_H);
         }
-        let mut y = b.bottom() + self.s(2);
-        // 뷰포트 하한(08-20) — 아래로 펴면 잘리는 자리는 **시작 위치를 위로
-        // 이동**해 전체 목록이 보이게 한다(끝자리 = 위로 펼침과 동치). 위로도
-        // 모자라면 0에서 멈춘다(잘려도 상단부터 — 히트는 popup_rect 단일 원천).
-        // 하한 = 호스트가 준 값과 표면 높이 가운데 더 위쪽(둘 다 없으면 종전대로 아래로만).
-        let limit = match (
-            self.core().viewport_bottom,
+        // 폭 = 박스 폭과 내용 폭 가운데 큰 쪽(215차).
+        let w = b.w.max(self.core().content_w.get().unwrap_or(0));
+        // 배치 = 공용 드롭다운 규칙(T-578 A6): 아래 → 넘치면 머리 위 → 둘 다 안 되면 밀어 넣기 · 가로는 넘치는 만큼만 당긴다.
+        // 경계 = 호스트가 준 하한(08-20)과 paint가 배운 표면 가운데 더 좁은 쪽 · 하나도 모르면 종전대로 아래로만
+        // (히트는 popup_rect 단일 원천).
+        let surface = match (
+            self.core().surface_right.get(),
             self.core().surface_bottom.get(),
         ) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
+            (Some(sw), Some(sh)) => Some((sw, sh)),
+            _ => None,
         };
-        if let Some(limit) = limit {
-            if y + h > limit {
-                y = (limit - h).min(b.y - self.s(2) - h).max(0);
-            }
-        }
-        // 폭 = 박스 폭과 내용 폭 가운데 큰 쪽(215차) · 표면 오른쪽을 넘으면 왼쪽으로 당긴다(0에서 멈춤).
-        let w = b.w.max(self.core().content_w.get().unwrap_or(0));
-        let mut x = b.x;
-        if let Some(right) = self.core().surface_right.get() {
-            if x + w > right {
-                x = (right - w).max(0);
-            }
-        }
-        Rect::new(x, y, w, h)
+        let host = crate::geom::dropdown_host(surface, self.core().viewport_bottom);
+        crate::geom::place_dropdown(b, (w, h), self.s(2), host)
     }
     /// (x,y) → 드롭다운 히트(항목/확장).
     fn popup_hit(&self, x: i32, y: i32) -> Option<PopupHit> {

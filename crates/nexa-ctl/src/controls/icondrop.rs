@@ -10,7 +10,7 @@
 //! [`IconDropdown::take_changed`] 1회성 보고 — 영속·적용은 호스트 몫(위젯은
 //! 저장을 모른다).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use crate::draw::{DrawCtx, FontSlot};
@@ -57,6 +57,8 @@ pub struct IconDropdown {
     scale: f32,
     /// 틴트 캐시(항목×색) — 페인트가 `&self`라 내부 가변(툴바와 같은 문법).
     tint: RefCell<Vec<TintSlot>>,
+    /// paint가 배운 표면 크기(모르면 `None` = 버튼 아래 그대로) — 팝업을 표면 안에 놓는 데 쓴다(T-578 A6).
+    surface: Cell<Option<(i32, i32)>>,
 }
 
 /// 틴트 캐시 한 칸 — (마지막 색, 그 색으로 구운 이미지).
@@ -78,6 +80,7 @@ impl IconDropdown {
             changed: None,
             scale: 1.0,
             tint: RefCell::new(vec![None; n]),
+            surface: Cell::new(None),
         }
     }
 
@@ -117,7 +120,13 @@ impl IconDropdown {
         self.open
     }
 
-    /// 팝업 패널 영역(열려 있을 때) — 버튼 바로 아래.
+    fn learn_surface(&self, ctx: &dyn DrawCtx) {
+        if let Some(sz) = ctx.surface_size() {
+            self.surface.set(Some(sz));
+        }
+    }
+
+    /// 팝업 패널 영역(열려 있을 때) — 공용 드롭다운 규칙(T-578 A6): 버튼 아래 → 넘치면 버튼 위 → 밀어 넣기 · 가로도 표면 안으로.
     fn popup_rect(&self) -> Rect {
         let b = self.base.bounds;
         let row_h = self.s(ROW_H);
@@ -136,11 +145,11 @@ impl IconDropdown {
             .max()
             .unwrap_or(40);
         let w = self.s(ROW_H + 12 + label_w);
-        Rect::new(
-            b.x,
-            b.bottom() + self.s(2),
-            w.max(b.w),
-            row_h * n + self.s(8),
+        crate::geom::place_dropdown(
+            b,
+            (w.max(b.w), row_h * n + self.s(8)),
+            self.s(2),
+            crate::geom::dropdown_host(self.surface.get(), None),
         )
     }
 
@@ -182,6 +191,7 @@ impl IconDropdown {
         if !self.open {
             return;
         }
+        self.learn_surface(ctx);
         let p = self.popup_rect();
         ctx.fill_rect(p, theme.panel_bg_alt);
         ctx.stroke_round_rect(p, self.s(4), theme.border, 1.0);
@@ -288,6 +298,7 @@ impl Widget for IconDropdown {
     }
 
     fn paint(&self, ctx: &mut dyn DrawCtx, theme: &Theme) {
+        self.learn_surface(ctx);
         let b = self.base.bounds;
         // 버튼 = 현재 선택 아이콘 + 우하단 ▾ 캐럿(툴바 슬롯과 같은 시각 문법).
         if self.open {
@@ -416,6 +427,33 @@ mod tests {
             &mut inv,
         );
         assert!(!w.is_open(), "Esc = 닫힘");
+    }
+
+    /// 표면을 배우면 팝업과 행이 표면 안(T-578 A6) — 오른쪽 아래 구석 = 위로 뒤집고 왼쪽으로 당긴다 · 모르면 버튼 아래 그대로.
+    #[test]
+    fn popup_stays_inside_the_learned_surface() {
+        let (mut w, mut inv) = drop3();
+        assert_eq!(w.popup_rect().y, 44, "표면을 모르면 버튼 아래(틈 2)");
+        w.surface.set(Some((300, 200)));
+        w.set_bounds(Rect::new(264, 164, 32, 32), &mut inv);
+        let p = w.popup_rect();
+        assert!(
+            p.right() <= 300 && p.bottom() <= 164 && p.x >= 0 && p.y >= 0,
+            "{p:?}"
+        );
+        // 행 적중도 같은 사각형을 따른다 — 옮겨진 자리의 셋째 행을 눌러 고른다.
+        w.on_event(&down(270, 170), &mut inv);
+        let r = w.popup_row(2);
+        assert!(p.contains(Point { x: r.x, y: r.y }));
+        w.on_event(&down(r.x + 4, r.y + 4), &mut inv);
+        w.on_event(
+            &InputEvent::MouseUp {
+                x: r.x + 4,
+                y: r.y + 4,
+            },
+            &mut inv,
+        );
+        assert_eq!(w.take_changed(), Some("c"));
     }
 
     /// 같은 항목 재선택은 변경 보고가 없다(무의미한 저장·재정렬 방지).
