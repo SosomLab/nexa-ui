@@ -81,6 +81,14 @@ impl TrayHandle {
         imp::update(content);
     }
 
+    /// 아이콘이 지금 OS에 올라 있는가 — Windows = 셸이 아이콘 등록(`NIM_ADD`)을 받아들였다 · macOS = 메뉴 막대
+    /// 항목과 그 버튼이 만들어졌다. Windows는 [`spawn`] 직후에는 아직 `false`일 수 있다(전용 스레드가 올린다) —
+    /// 셸이 없으면 계속 `false`이고, 셸이 뜨면 `true`가 된다. 사용자의 눈에 보이는지(넘침 영역에 접혔는지)는 모른다.
+    #[must_use]
+    pub fn is_shown(&self) -> bool {
+        imp::is_shown()
+    }
+
     /// 아이콘을 지운다. 프로세스를 끝내기 전에 부른다 — 안 부르면 Windows 알림 영역에 마우스를 올릴 때까지
     /// 죽은 아이콘이 남는다. 지운 뒤의 [`TrayHandle::update`]는 아무것도 하지 않고, 다시 띄울 수는 없다.
     pub fn remove(&self) {
@@ -146,7 +154,7 @@ fn tip_cells(tip: &str) -> [u16; 128] {
 mod imp {
     use super::{bgra, icon_ok, picked, tip_cells, OnEvent, TrayContent, TrayEvent, TrayItem};
     use core::ffi::c_void;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     pub(super) const FAILURE_HINT: &str = "the tray icon could not be created";
@@ -305,6 +313,8 @@ mod imp {
     static HWND: AtomicIsize = AtomicIsize::new(0);
     static PREV_ICON: AtomicIsize = AtomicIsize::new(0);
     static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+    /// 셸이 아이콘 등록을 받아들였다.
+    static SHOWN: AtomicBool = AtomicBool::new(false);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -380,8 +390,9 @@ mod imp {
         nid.icon = icon;
         nid.tip = tip_cells(&c.tooltip);
         // SAFETY: `nid`는 다 채운 지역 값이고 호출 동안만 쓰인다.
-        unsafe {
-            Shell_NotifyIconW(op, &mut nid);
+        let ok = unsafe { Shell_NotifyIconW(op, &mut nid) } != 0;
+        if op == NIM_ADD {
+            SHOWN.store(ok, Ordering::Release);
         }
         let prev = PREV_ICON.swap(icon, Ordering::AcqRel);
         if prev != 0 {
@@ -465,6 +476,7 @@ mod imp {
             }
             WM_DESTROY => {
                 HWND.store(0, Ordering::Release);
+                SHOWN.store(false, Ordering::Release);
                 let mut nid = blank(hwnd);
                 // SAFETY: 창이 사라질 때 아이콘을 지운다 — `nid`는 다 채운 지역 값.
                 unsafe {
@@ -575,6 +587,10 @@ mod imp {
                 PostMessageW(hwnd, WM_APP_UPDATE, 0, 0);
             }
         }
+    }
+
+    pub(super) fn is_shown() -> bool {
+        SHOWN.load(Ordering::Acquire)
     }
 
     pub(super) fn remove() {
@@ -946,6 +962,20 @@ mod imp {
         });
     }
 
+    pub(super) fn is_shown() -> bool {
+        if !main_thread() {
+            return false;
+        }
+        STATE.with(|s| {
+            s.try_borrow().is_ok_and(|g| {
+                g.as_ref().is_some_and(|st| {
+                    // SAFETY: 메인 스레드 · `spawn`이 잡아 둔 살아 있는 항목에 인자 없는 조회를 보낸다.
+                    !unsafe { send(st.item, sel(c"button")) }.is_null()
+                })
+            })
+        })
+    }
+
     pub(super) fn remove() {
         if !main_thread() {
             return;
@@ -978,6 +1008,9 @@ mod imp {
         false
     }
     pub(super) fn update(_content: TrayContent) {}
+    pub(super) fn is_shown() -> bool {
+        false
+    }
     pub(super) fn remove() {}
 }
 
