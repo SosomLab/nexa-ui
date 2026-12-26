@@ -278,67 +278,6 @@ pub fn contrast_order(colors: &[Color]) -> Vec<Color> {
     best.2.into_iter().map(|i| colors[i]).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// 이웃 단계(끝→처음 포함)의 최소 대비.
-    fn min_adjacent(c: &[Color]) -> f32 {
-        (0..c.len())
-            .map(|i| color_contrast(c[i], c[(i + 1) % c.len()]))
-            .fold(f32::MAX, f32::min)
-    }
-
-    #[test]
-    fn contrast_order_separates_neighbours() {
-        // 무지개 순서(이웃이 비슷한 색) → 이웃 대비가 뚜렷이 커지고 · 첫 색·색 집합은 그대로.
-        let rainbow: Vec<Color> = ["FF0000", "FF8000", "FFD000", "00C000", "0080FF", "8000FF"]
-            .iter()
-            .filter_map(|h| color_from_hex(h))
-            .collect();
-        let out = contrast_order(&rainbow);
-        assert_eq!(out[0], rainbow[0]);
-        let mut a: Vec<u32> = rainbow.iter().map(|c| c.0).collect();
-        let mut b: Vec<u32> = out.iter().map(|c| c.0).collect();
-        a.sort_unstable();
-        b.sort_unstable();
-        assert_eq!(a, b);
-        assert!(min_adjacent(&out) > min_adjacent(&rainbow) + 0.15);
-        // 3색 이하 = 그대로 · 많은 색 = 탐욕(집합 보존).
-        assert_eq!(contrast_order(&rainbow[..3]), rainbow[..3].to_vec());
-        let many: Vec<Color> = (0..12).map(|i| Color(0x0010_2030 * (i + 1))).collect();
-        assert_eq!(contrast_order(&many).len(), 12);
-        assert!(is_warm(Color(0x00FF_8000)) && !is_warm(Color(0x0000_80FF)));
-    }
-
-    #[test]
-    fn theme_rainbow_is_already_contrast_ordered() {
-        // 기본 팔레트는 설계 시점에 정렬해 둔다(런타임 비용 0) — 이웃은 따뜻함↔차가움이 번갈아 온다.
-        for th in [Theme::dark(), Theme::light()] {
-            assert_eq!(contrast_order(&th.rainbow), th.rainbow.to_vec());
-            for i in 0..th.rainbow.len() {
-                let (a, b) = (th.rainbow[i], th.rainbow[(i + 1) % th.rainbow.len()]);
-                assert_ne!(is_warm(a), is_warm(b), "{i}");
-            }
-        }
-    }
-
-    #[test]
-    fn default_is_dark() {
-        assert_eq!(Theme::default(), Theme::dark());
-    }
-
-    #[test]
-    fn light_and_dark_share_shape_not_values() {
-        assert_ne!(Theme::dark().panel_bg, Theme::light().panel_bg);
-        assert_eq!(
-            Theme::dark().accent,
-            Theme::light().accent,
-            "강조색은 공통(임시)"
-        );
-    }
-}
-
 /// 영역별 글꼴 설정 — 크기·굵기·기울임(사용자 설정 · FR-U 가독성).
 ///
 /// 글꼴 **패밀리** 선택은 시스템 폰트 열거(M3-3 확장)가 필요해 v1은 시스템 1벌 위에서
@@ -413,5 +352,66 @@ impl Default for FontPrefs {
             message: plain(18.0),
             status: plain(15.0), // 상태바 가독성 상향(13→15 · 사용자 확정 08-09)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 이웃 단계(끝→처음 포함)의 최소 대비.
+    fn min_adjacent(c: &[Color]) -> f32 {
+        (0..c.len())
+            .map(|i| color_contrast(c[i], c[(i + 1) % c.len()]))
+            .fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn contrast_order_separates_neighbours() {
+        // 무지개 순서(이웃이 비슷한 색) → 이웃 대비가 뚜렷이 커지고 · 첫 색·색 집합은 그대로.
+        let rainbow: Vec<Color> = ["FF0000", "FF8000", "FFD000", "00C000", "0080FF", "8000FF"]
+            .iter()
+            .filter_map(|h| color_from_hex(h))
+            .collect();
+        let out = contrast_order(&rainbow);
+        assert_eq!(out[0], rainbow[0]);
+        let mut a: Vec<u32> = rainbow.iter().map(|c| c.0).collect();
+        let mut b: Vec<u32> = out.iter().map(|c| c.0).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b);
+        assert!(min_adjacent(&out) > min_adjacent(&rainbow) + 0.15);
+        // 3색 이하 = 그대로 · 많은 색 = 탐욕(집합 보존).
+        assert_eq!(contrast_order(&rainbow[..3]), rainbow[..3].to_vec());
+        let many: Vec<Color> = (0..12).map(|i| Color(0x0010_2030 * (i + 1))).collect();
+        assert_eq!(contrast_order(&many).len(), 12);
+        assert!(is_warm(Color(0x00FF_8000)) && !is_warm(Color(0x0000_80FF)));
+    }
+
+    #[test]
+    fn theme_rainbow_is_already_contrast_ordered() {
+        // 기본 팔레트는 설계 시점에 정렬해 둔다(런타임 비용 0) — 이웃은 따뜻함↔차가움이 번갈아 온다.
+        for th in [Theme::dark(), Theme::light()] {
+            assert_eq!(contrast_order(&th.rainbow), th.rainbow.to_vec());
+            for i in 0..th.rainbow.len() {
+                let (a, b) = (th.rainbow[i], th.rainbow[(i + 1) % th.rainbow.len()]);
+                assert_ne!(is_warm(a), is_warm(b), "{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn default_is_dark() {
+        assert_eq!(Theme::default(), Theme::dark());
+    }
+
+    #[test]
+    fn light_and_dark_share_shape_not_values() {
+        assert_ne!(Theme::dark().panel_bg, Theme::light().panel_bg);
+        assert_eq!(
+            Theme::dark().accent,
+            Theme::light().accent,
+            "강조색은 공통(임시)"
+        );
     }
 }
