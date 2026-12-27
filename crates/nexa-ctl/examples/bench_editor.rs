@@ -382,6 +382,14 @@ fn long_line_bench() {
         if on("br") {
             tb.set_bracket_opts(nexa_ctl::BracketOpts::default());
         }
+        // `nobr` = 괄호 쌍 표를 끈다(기본값은 켜져 있다 — 긴 줄에서 편집마다 줄 전체를 훑는 몫을 가르는 스위치 · T-555).
+        if on("nobr") {
+            tb.set_bracket_opts(nexa_ctl::BracketOpts {
+                rainbow: false,
+                match_mode: 0,
+                ..nexa_ctl::BracketOpts::default()
+            });
+        }
         let t = Instant::now();
         tb.set_text(&line);
         let set_ms = ms(t, 1);

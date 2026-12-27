@@ -73,6 +73,12 @@ impl TokenKind {
 /// `out` = (글자 수, 종류) 연속 스팬(줄 전체를 덮는다).
 pub trait Highlighter: std::fmt::Debug {
     fn line_spans(&self, line: &str, state: &mut u32, out: &mut Vec<(usize, TokenKind)>);
+    /// **구조만** — 토큰 경계와 줄 끝 상태는 [`Self::line_spans`]와 같고, 낱말의 종류(키워드 · 자료형 · 함수 · 명령)는 가리지
+    /// 않아도 된다(그런 낱말은 `Plain`으로 내도 된다). 주석 · 문자열 구간과 상태만 쓰는 소비자(괄호 쌍 표)가 부른다 — 긴 한 줄을
+    /// 편집할 때마다 낱말 수십만 개를 분류하지 않게(nexa-sql T-555 · 12-28). 기본 구현 = `line_spans` 그대로.
+    fn structure_spans(&self, line: &str, state: &mut u32, out: &mut Vec<(usize, TokenKind)>) {
+        self.line_spans(line, state, out);
+    }
     fn name(&self) -> &str;
     /// 이 구문에서 문자열 안의 **같은 인용부호 두 번**(`'O''Neil'` · `"a""b"`)이 한 글자 이스케이프인가 — 쌍 표([`super::PairTable`])가
     /// 그 자리를 문자열의 시작/끝으로 잡지 않게(nexa-sql 사용자 09-23 "SQL의 `''`는 `'` 하나를 전달하는 이스케이프 · 쌍 대상에서 제외").
@@ -297,6 +303,17 @@ impl SyntaxSpec {
         if t.is_empty() {
             return false;
         }
+        // 구분자보다 훨씬 긴 줄은 대문자로 바꿔 보지 않는다(긴 한 줄을 통째로 복사하지 않게) — 대문자 변환은 바이트 수를 줄일 수
+        //   있으므로(예: `ı` 2바이트 → `I` 1바이트 · 많아야 1/3) 가장 긴 구분자의 4배를 넘을 때만 거른다 = 결과는 같다.
+        let longest = self
+            .line_delimiters
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0);
+        if t.len() > longest * 4 {
+            return false;
+        }
         let t = if self.case_insensitive {
             t.to_uppercase()
         } else {
@@ -350,6 +367,23 @@ impl Highlighter for SyntaxSpec {
     }
 
     fn line_spans(&self, line: &str, state: &mut u32, out: &mut Vec<(usize, TokenKind)>) {
+        self.spans_impl(line, state, out, true);
+    }
+    fn structure_spans(&self, line: &str, state: &mut u32, out: &mut Vec<(usize, TokenKind)>) {
+        self.spans_impl(line, state, out, false);
+    }
+}
+
+impl SyntaxSpec {
+    /// 줄 하나의 토큰 — `classify`가 거짓이면 낱말의 종류를 가리지 않고 `Plain`으로 낸다(경계 · 상태 전이는 같은 코드 · 낱말의
+    /// 종류는 어떤 상태 전이에도 쓰이지 않는다).
+    fn spans_impl(
+        &self,
+        line: &str,
+        state: &mut u32,
+        out: &mut Vec<(usize, TokenKind)>,
+        classify: bool,
+    ) {
         let chars: Vec<char> = line.chars().collect();
         let n = chars.len();
         let mut i = 0;
@@ -491,8 +525,12 @@ impl Highlighter for SyntaxSpec {
                 while j < n && self.is_ident(chars[j]) {
                     j += 1;
                 }
-                let word: String = chars[i..j].iter().collect();
-                let k = self.word_kind(&word);
+                let k = if classify {
+                    let word: String = chars[i..j].iter().collect();
+                    self.word_kind(&word)
+                } else {
+                    TokenKind::Plain
+                };
                 push_span(out, j - i, k);
                 i = j;
                 continue;
@@ -611,6 +649,137 @@ keywords = true false null
 
 #[cfg(test)]
 mod tests {
+    /// ★ T-555(12-28): `structure_spans`는 `line_spans`와 토큰 경계 · 줄 끝 상태가 같고 낱말 종류만 `Plain`이다 — 난수 줄(주석 ·
+    /// 문자열 · 구분자 줄 · 바인드 · 숫자 · 한글 · 여러 줄 상태)을 규격 여럿에 돌려 대조한다.
+    #[test]
+    fn structure_spans_match_line_spans_except_word_kinds() {
+        fn rng(seed: &mut u64) -> u64 {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        }
+        let mut alt = SyntaxSpec::sql();
+        alt.name = "alt".into();
+        alt.line_comments = vec!["--".into(), "#".into()];
+        alt.block_comments = vec![("/*".into(), "*/".into()), ("{-".into(), "-}".into())];
+        alt.strings = vec!['\'', '"', '`'];
+        alt.escape_backslash = true;
+        alt.line_delimiters = vec!["/".into(), "GO".into(), "DELIMITER".into()];
+        let mut cs = alt.clone();
+        cs.name = "cs".into();
+        cs.case_insensitive = false;
+        let pieces = [
+            "select",
+            "FROM",
+            "varchar2",
+            "count",
+            "go",
+            "GO",
+            "/",
+            "delimiter",
+            " ",
+            " ",
+            "\t",
+            "/*",
+            "*/",
+            "{-",
+            "-}",
+            "--",
+            "#",
+            "'",
+            "''",
+            "\"",
+            "`",
+            "\\",
+            "(",
+            ")",
+            "[",
+            "]",
+            "{",
+            "}",
+            ";",
+            ":name",
+            "::",
+            ":=",
+            "@v",
+            "&x",
+            "?",
+            "$tag$",
+            "q'[",
+            "N'",
+            "E'",
+            "12.5",
+            ".5",
+            "1e3",
+            "값",
+            "한글_이름",
+            "ı",
+            "ß",
+            "x1",
+            ",",
+            "=",
+            "*",
+            "-",
+            ".",
+        ];
+        let coarse = |spans: &[(usize, TokenKind)]| {
+            let mut out: Vec<(usize, TokenKind)> = Vec::new();
+            for &(n, k) in spans {
+                let k = match k {
+                    TokenKind::Keyword
+                    | TokenKind::Datatype
+                    | TokenKind::Function
+                    | TokenKind::Command => TokenKind::Plain,
+                    k => k,
+                };
+                push_span(&mut out, n, k);
+            }
+            out
+        };
+        for spec in [
+            SyntaxSpec::sql(),
+            SyntaxSpec::json(),
+            SyntaxSpec::plain(),
+            alt,
+            cs,
+        ] {
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ spec.name.len() as u64;
+            let (mut st_full, mut st_coarse) = (0u32, 0u32);
+            let mut classified = 0usize;
+            for row in 0..4_000 {
+                // 열에 하나는 긴 줄(띠 문턱 4096바이트를 넘는다) · 가끔 구분자만 있는 줄.
+                let n = match rng(&mut seed) % 10 {
+                    0 => 1_500,
+                    1 => 1,
+                    _ => rng(&mut seed) % 24,
+                };
+                let mut line = String::new();
+                for _ in 0..n {
+                    line.push_str(pieces[(rng(&mut seed) as usize) % pieces.len()]);
+                }
+                let (mut full, mut fast) = (Vec::new(), Vec::new());
+                spec.line_spans(&line, &mut st_full, &mut full);
+                spec.structure_spans(&line, &mut st_coarse, &mut fast);
+                assert_eq!(st_full, st_coarse, "{} row {row}: {line:?}", spec.name);
+                assert_eq!(coarse(&full), fast, "{} row {row}: {line:?}", spec.name);
+                classified += full
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s.1,
+                            TokenKind::Keyword | TokenKind::Datatype | TokenKind::Function
+                        )
+                    })
+                    .count();
+            }
+            // 재료가 실제로 분류를 탔는지(SQL 계열) — 대조가 빈말이 아니게.
+            if !spec.keywords.is_empty() && !spec.name.eq_ignore_ascii_case("json") {
+                assert!(classified > 100, "{} classified {classified}", spec.name);
+            }
+        }
+    }
+
     use super::*;
 
     /// ★ JSON 규격(10-30 · nexa-sql T-76): 문자열(역슬래시 이스케이프) · `//` 주석 · 숫자 · true/false/null · 대소문자 구분.

@@ -291,7 +291,8 @@ impl<'a> Scanner<'a> {
         self.chars.extend(line.chars());
         self.spans.clear();
         if let Some(h) = self.hl {
-            h.line_spans(line, &mut self.state, &mut self.spans);
+            // 주석 · 문자열 구간과 줄 끝 상태만 쓴다 → 낱말 분류를 건너뛰는 길로(긴 한 줄 편집마다의 비용 · T-555).
+            h.structure_spans(line, &mut self.state, &mut self.spans);
         } else {
             self.spans.push((self.chars.len(), TokenKind::Plain));
         }
@@ -866,6 +867,75 @@ mod tests {
                         "step {step} 체크포인트 수"
                     );
                     table = inc;
+                }
+            }
+        }
+    }
+
+    /// ★ T-555(12-28): 쌍 표는 강조기의 `structure_spans`(낱말 분류 없음)로 만든다 — `line_spans`만 가진 강조기(기본 구현)로 만든
+    /// 표와 같다(여러 줄 주석이 긴 줄을 가로지르는 경우 · 문자열 안 괄호 · 줄 구분자 포함).
+    #[test]
+    fn table_from_structure_spans_equals_table_from_line_spans() {
+        /// `structure_spans`를 따로 두지 않은 강조기 = 종전 길(`line_spans`).
+        #[derive(Debug)]
+        struct Full(crate::highlight::SyntaxSpec);
+        impl Highlighter for Full {
+            fn line_spans(&self, line: &str, state: &mut u32, out: &mut Vec<(usize, TokenKind)>) {
+                self.0.line_spans(line, state, out);
+            }
+            fn name(&self) -> &str {
+                self.0.name()
+            }
+            fn doubled_quote_escapes(&self) -> bool {
+                self.0.doubled_quote_escapes()
+            }
+            fn strings_span_lines(&self) -> bool {
+                self.0.strings_span_lines()
+            }
+        }
+        let pieces = [
+            "select ", "from ", "count", "(", "(", ")", ")", "[", "]", "{", "}", "/*", "*/", "--",
+            "'", "''", "\"", " ", "x", "값", ";", "\n", "\n", "/\n", "go\n", ",",
+        ];
+        for spec in [
+            crate::highlight::SyntaxSpec::sql(),
+            crate::highlight::SyntaxSpec::json(),
+        ] {
+            let full = Full(spec.clone());
+            let mut seed = 0xA076_1D64_78BD_642Fu64;
+            for round in 0..30 {
+                let mut text = String::new();
+                for _ in 0..600 {
+                    text.push_str(pieces[(rng(&mut seed) as usize) % pieces.len()]);
+                }
+                // 긴 줄 하나(4096바이트 초과)를 가운데에 — 앞에서 연 주석 · 괄호가 가로지를 수 있다.
+                text.push_str("\n(a, /* c */ ");
+                for _ in 0..1_200 {
+                    let p = pieces[(rng(&mut seed) as usize) % pieces.len()];
+                    if !p.contains('\n') {
+                        text.push_str(p);
+                    }
+                }
+                text.push_str("\n) x */ ]\n");
+                for _ in 0..300 {
+                    text.push_str(pieces[(rng(&mut seed) as usize) % pieces.len()]);
+                }
+                for opts in [
+                    PairOpts::default(),
+                    PairOpts {
+                        kinds: PairOpts::ALL,
+                        in_strings: false,
+                    },
+                ] {
+                    let a = PairTable::build(&text, Some(&spec), opts);
+                    let b = PairTable::build(&text, Some(&full), opts);
+                    assert_eq!(
+                        observable(&a),
+                        observable(&b),
+                        "{} round {round}",
+                        spec.name
+                    );
+                    assert_eq!(a.checkpoint_count(), b.checkpoint_count());
                 }
             }
         }
