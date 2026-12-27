@@ -359,6 +359,44 @@ fn long_line_bench() {
             std::hint::black_box(line.chars().collect::<Vec<char>>());
         }
         println!("  piece: Vec<char> of the line = {:.2} ms", ms(t, 5));
+        // 괄호 쌍 표의 몫(T-555 바-1): 구조 스팬만 · 낱말 분류까지(견줌) · 표 전체(강조기 있음 = 구조 스팬 + 쌍 스캐너) · 강조기 없는 표.
+        {
+            use nexa_ctl::Highlighter;
+            let spec = nexa_ctl::SyntaxSpec::sql();
+            let mut spans = Vec::new();
+            for (name, structure) in [("structure_spans", true), ("line_spans", false)] {
+                let t = Instant::now();
+                for _ in 0..5 {
+                    spans.clear();
+                    let mut st = 0u32;
+                    if structure {
+                        spec.structure_spans(&line, &mut st, &mut spans);
+                    } else {
+                        spec.line_spans(&line, &mut st, &mut spans);
+                    }
+                }
+                println!(
+                    "  piece: {name} of the line = {:.2} ms ({} spans)",
+                    ms(t, 5),
+                    spans.len()
+                );
+            }
+            let opts = nexa_ctl::PairOpts::default();
+            for (name, hl) in [
+                ("with highlighter", Some(&spec as &dyn Highlighter)),
+                ("no highlighter", None),
+            ] {
+                let t = Instant::now();
+                let mut n = 0;
+                for _ in 0..5 {
+                    n = nexa_ctl::PairTable::build(&line, hl, opts).len();
+                }
+                println!(
+                    "  piece: PairTable::build ({name}) = {:.2} ms ({n} pairs)",
+                    ms(t, 5)
+                );
+            }
+        }
         let mut inv = Invalidations::default();
         let mut tb = TextBox::new("").with_multiline();
         tb.set_bounds(Rect::new(0, 0, w as i32, h as i32), &mut inv);
@@ -366,6 +404,8 @@ fn long_line_bench() {
         // `BENCH_LONG_FEATS=hl,ln,base,mm,occ,br|all` = 앱이 켜는 기능을 얹은 값(위 main의 둘째 인자와 같은 이름).
         let feats = std::env::var("BENCH_LONG_FEATS").unwrap_or_default();
         let on = |f: &str| feats == "all" || feats.split(',').any(|x| x == f);
+        // 끄는 스위치는 "all"에 딸려 오지 않는다(종전: all = nobr 까지 참 → "전부 켬"이 쌍 표를 끈 값이었다 · T-555 바-1).
+        let off = |f: &str| feats.split(',').any(|x| x == f);
         if on("hl") {
             tb.set_highlighter(Some(std::rc::Rc::new(nexa_ctl::SyntaxSpec::sql())));
         }
@@ -383,7 +423,7 @@ fn long_line_bench() {
             tb.set_bracket_opts(nexa_ctl::BracketOpts::default());
         }
         // `nobr` = 괄호 쌍 표를 끈다(기본값은 켜져 있다 — 긴 줄에서 편집마다 줄 전체를 훑는 몫을 가르는 스위치 · T-555).
-        if on("nobr") {
+        if off("nobr") {
             tb.set_bracket_opts(nexa_ctl::BracketOpts {
                 rainbow: false,
                 match_mode: 0,
