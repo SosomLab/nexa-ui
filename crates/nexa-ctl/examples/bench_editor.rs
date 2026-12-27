@@ -1,5 +1,6 @@
 //! 편집기 페인트·캐럿 이동 벤치(nexa-sql 사용자 09-19 "커서 이동이 느린 것 같다" 실측용).
 //! `cargo run --release -p nexa-ctl --example bench_editor [lines]` — 2 MB급 본문을 멀티라인 TextBox에 넣고
+//! `BENCH_LONGLINE=1` = 긴 한 줄(2 MB · ASCII · 한글 섞임)의 타이핑 · IME 조합 · 깜빡임 페인트와 줄 전체 측정 · 복사 값.
 //! ① 오프스크린 페인트 30회 평균 ② ↓ 키 100회 평균 ③ Home/End 100회 평균 ④ text()+collect 1회를 ms로 찍는다.
 use nexa_ctl::controls::TextBox;
 use nexa_ctl::event::{InputEvent, Key};
@@ -12,6 +13,11 @@ use nexa_gfx::Surface;
 use std::time::Instant;
 
 fn main() {
+    // `BENCH_LONGLINE=1` = 긴 **한 줄**(줄바꿈 없는 2 MB) 타이핑 · 조합의 몫 분해(nexa-sql T-555 · 12-28) — 아래 함수만 돌고 끝낸다.
+    if std::env::var_os("BENCH_LONGLINE").is_some() {
+        long_line_bench();
+        return;
+    }
     let lines: usize = std::env::args()
         .nth(1)
         .and_then(|s| s.parse().ok())
@@ -251,4 +257,209 @@ fn main() {
         "paint work total: hl rows {scanned} · measured rows {measured} · approx {:.1} MB",
         tb.approx_bytes() as f64 / 1048576.0
     );
+}
+
+/// 긴 한 줄의 몫 분해(nexa-sql T-555): 캐럿 자리 셋(앞 · 가운데 · 끝)에서 ① 그대로 다시 그리기(= 캐럿 깜빡임) ② 한 글자 입력 +
+/// 그리기 ③ 조합 글을 바꾸며 그리기 ④ 조합 중 그대로 다시 그리기, 그리고 다른 줄에서 조합할 때 보이는 긴 줄의 값.
+/// 페인트 안쪽은 공개 API로 가를 수 없어, 같은 줄의 "줄 전체 접두 폭 한 번" · "문자열 복사" · "글자 배열 만들기"를 따로 잰다.
+fn long_line_bench() {
+    use nexa_ctl::draw::DrawCtx;
+    let Some(mono) = nexa_font::mono_font(None) else {
+        eprintln!("no mono font");
+        return;
+    };
+    let (w, h) = (1600usize, 1000usize);
+    let mut buf = vec![0u32; w * h];
+    let theme = Theme::default();
+    let prefs = FontPrefs {
+        base: SlotFont {
+            size: 14.0,
+            bold: false,
+            italic: false,
+        },
+        ..FontPrefs::default()
+    };
+    let ms = |t: Instant, n: usize| t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+    let paint = |tb: &TextBox, buf: &mut [u32]| {
+        let mut s = Surface::new(buf, w, h);
+        let mut dc = RasterCtx::new(&mut s, &mono.font, 1.0).with_fonts(prefs);
+        tb.paint(&mut dc, &theme);
+    };
+    let paints = |tb: &TextBox, buf: &mut [u32], n: usize| {
+        let t = Instant::now();
+        for _ in 0..n {
+            paint(tb, buf);
+        }
+        ms(t, n)
+    };
+    const N: usize = 8;
+    for (kind, unit, reps) in [
+        (
+            "ascii",
+            "select col_a, col_b from t where x = 1; ",
+            50_000usize,
+        ),
+        ("ko", "값 가나다 abc where x = 1; ", 74_075usize),
+    ] {
+        let line = unit.repeat(reps);
+        let chars = line.chars().count();
+        println!(
+            "== long line [{kind}]: {} bytes · {chars} chars",
+            line.len()
+        );
+        // 따로 잰 조각(계산용).
+        {
+            let mut s = Surface::new(&mut buf, w, h);
+            let mut dc = RasterCtx::new(&mut s, &mono.font, 1.0).with_fonts(prefs);
+            let mut out = Vec::new();
+            dc.text_prefix_widths(&line, &mut out); // 워밍업(전진 폭 캐시)
+            let t = Instant::now();
+            for _ in 0..3 {
+                out.clear();
+                dc.text_prefix_widths(&line, &mut out);
+            }
+            println!(
+                "  piece: prefix widths of the whole line once = {:.2} ms",
+                ms(t, 3)
+            );
+            // 띠(4096글자)마다 따로 잰 접두 폭 + 띠 시작 누적 = 줄 전체 접두 폭과 같은가(탭 원점 의심 · 흉내 — 제품 코드를 부르지 않는다).
+            let tabbed: String = line
+                .chars()
+                .enumerate()
+                .map(|(i, c)| if i % 53 == 17 { '\t' } else { c })
+                .collect();
+            let mut whole = Vec::new();
+            dc.text_prefix_widths(&tabbed, &mut whole);
+            let cs: Vec<char> = tabbed.chars().collect();
+            let (mut diff, mut first, mut x0) = (0usize, None, 0i32);
+            for (b, chunk) in cs.chunks(4096).enumerate() {
+                let piece: String = chunk.iter().collect();
+                let mut xs = Vec::new();
+                dc.text_prefix_widths(&piece, &mut xs);
+                for (k, x) in xs.iter().enumerate() {
+                    if whole[b * 4096 + k] != x0 + x {
+                        diff += 1;
+                        first.get_or_insert((b * 4096 + k, whole[b * 4096 + k], x0 + x));
+                    }
+                }
+                x0 += xs.last().copied().unwrap_or(0);
+            }
+            println!(
+                "  tab check (band origin vs line origin · emulated): {diff} of {} prefix x differ · first = {first:?}",
+                whole.len()
+            );
+        }
+        let t = Instant::now();
+        for _ in 0..5 {
+            std::hint::black_box(line.clone());
+        }
+        println!("  piece: String copy of the line = {:.2} ms", ms(t, 5));
+        let t = Instant::now();
+        for _ in 0..5 {
+            std::hint::black_box(line.chars().collect::<Vec<char>>());
+        }
+        println!("  piece: Vec<char> of the line = {:.2} ms", ms(t, 5));
+        let mut inv = Invalidations::default();
+        let mut tb = TextBox::new("").with_multiline();
+        tb.set_bounds(Rect::new(0, 0, w as i32, h as i32), &mut inv);
+        tb.set_focused(true);
+        // `BENCH_LONG_FEATS=hl,ln,base,mm,occ,br|all` = 앱이 켜는 기능을 얹은 값(위 main의 둘째 인자와 같은 이름).
+        let feats = std::env::var("BENCH_LONG_FEATS").unwrap_or_default();
+        let on = |f: &str| feats == "all" || feats.split(',').any(|x| x == f);
+        if on("hl") {
+            tb.set_highlighter(Some(std::rc::Rc::new(nexa_ctl::SyntaxSpec::sql())));
+        }
+        if on("ln") {
+            tb.set_line_numbers(true);
+            tb.set_gutter_marks(true);
+        }
+        if on("mm") {
+            tb.set_minimap(true);
+        }
+        if on("occ") {
+            tb.set_occurrence_highlight(true);
+        }
+        if on("br") {
+            tb.set_bracket_opts(nexa_ctl::BracketOpts::default());
+        }
+        let t = Instant::now();
+        tb.set_text(&line);
+        let set_ms = ms(t, 1);
+        if on("base") {
+            tb.set_baseline(Some(&line));
+        }
+        if !feats.is_empty() {
+            println!("  features: {feats}");
+        }
+        let t = Instant::now();
+        paint(&tb, &mut buf);
+        println!("  set_text {set_ms:.1} ms · first paint {:.1} ms", ms(t, 1));
+        for (label, pos) in [
+            ("front", 8usize),
+            ("middle", chars / 2),
+            ("end", usize::MAX),
+        ] {
+            let pos = pos.min(tb.text().chars().count());
+            tb.select_range(pos, pos, &mut inv);
+            paint(&tb, &mut buf);
+            let idle = paints(&tb, &mut buf, N);
+            let (mut ev, mut pt) = (0.0f64, 0.0f64);
+            for _ in 0..N {
+                let t = Instant::now();
+                tb.on_event(&InputEvent::Char { c: 'x', now_ms: 0 }, &mut inv);
+                ev += ms(t, 1);
+                let t = Instant::now();
+                paint(&tb, &mut buf);
+                pt += ms(t, 1);
+            }
+            let (mut pe, mut pp) = (0.0f64, 0.0f64);
+            let ime_n = if std::env::var_os("BENCH_LONG_NOIME").is_some() {
+                0
+            } else {
+                N
+            };
+            for i in 0..ime_n {
+                let t = Instant::now();
+                tb.set_preedit(["ㄱ", "가", "각"][i % 3], &mut inv);
+                pe += ms(t, 1);
+                let t = Instant::now();
+                paint(&tb, &mut buf);
+                pp += ms(t, 1);
+            }
+            let pidle = if ime_n == 0 {
+                0.0
+            } else {
+                paints(&tb, &mut buf, N)
+            };
+            tb.set_preedit("", &mut inv);
+            paint(&tb, &mut buf);
+            let n = N as f64;
+            println!(
+                "  [{kind} · caret {label}] repaint(blink) {idle:.2} · type: event {:.2} + paint {:.2} · preedit: set {:.2} + paint {:.2} · preedit repaint(blink) {pidle:.2}  (ms)",
+                ev / n,
+                pt / n,
+                pe / n,
+                pp / n
+            );
+        }
+        // 다른 줄에서 조합: 긴 줄 + 짧은 줄 · 캐럿은 짧은 줄 끝(긴 줄은 화면에 보인다).
+        tb.set_text(&format!("{line}\nshort"));
+        let end = tb.text().chars().count();
+        tb.select_range(end, end, &mut inv);
+        paint(&tb, &mut buf);
+        let idle = paints(&tb, &mut buf, N);
+        let mut pp = 0.0f64;
+        for i in 0..N {
+            tb.set_preedit(["ㄱ", "가", "각"][i % 3], &mut inv);
+            let t = Instant::now();
+            paint(&tb, &mut buf);
+            pp += ms(t, 1);
+        }
+        let pidle = paints(&tb, &mut buf, N);
+        tb.set_preedit("", &mut inv);
+        println!(
+            "  [{kind} · preedit on another line] repaint {idle:.2} · preedit paint {:.2} · preedit repaint(blink) {pidle:.2}  (ms)",
+            pp / N as f64
+        );
+    }
 }
