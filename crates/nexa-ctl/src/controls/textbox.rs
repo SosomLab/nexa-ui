@@ -752,7 +752,7 @@ pub struct TextBox {
     row_hash_cache: std::cell::RefCell<RowHashSlot>,
     /// 캐시 재생성 횟수(테스트·진단 — 텍스트 변경 없이는 늘지 않아야 한다).
     minimap_builds: std::cell::Cell<u32>,
-    /// 미니맵 열쇠의 `tail`을 정하는 장부: (버퍼 세대, 본 변경 번호, 지금 번호) — 페인트가 변경 기록을 읽어 창 안 줄이 바뀌었으면 올린다.
+    /// 미니맵 열쇠의 `tail`을 정하는 장부: (버퍼 세대, 본 변경 번호, 지금 값) — 페인트가 변경 기록을 읽어 창 안 줄이 바뀌었으면 고친다.
     minimap_tail: std::cell::Cell<(u64, u64, u64)>,
     /// 미니맵 띠 위치(마지막 페인트 실측 · 히트 테스트 근거 · 꺼져 있으면 빈 Rect).
     minimap_rect: std::cell::Cell<Rect>,
@@ -1363,8 +1363,8 @@ struct MinimapKey {
     hash: u64,
     /// 창 첫 행의 구문 강조 상태(블록 주석 안이면 색이 달라진다).
     hl_state: u32,
-    /// 창 안의 줄이 편집될 때마다 오르는 번호(접지 않는 모드 + 구문 강조) — `hash`는 앞 `cols`글자만 보므로 그 **뒤**의 편집
-    /// (블록 주석을 열고 닫는 글 등)이 아래 행들의 색을 바꿔도 몰랐다(T-588 ⓔ).
+    /// 창 안에서 바뀐 줄 묶음의 **다음 줄 시작 상태**를 섞은 값(접지 않는 모드 + 구문 강조) — `hash`는 앞 `cols`글자만 보므로
+    /// 그 **뒤**의 편집(블록 주석을 열고 닫는 글 등)이 아래 행들의 색을 바꿔도 몰랐다(T-588 ⓔ). 상태가 그대로면 값도 그대로.
     tail: u64,
     has_hl: bool,
     /// 테마 색(본문·배경·구문 4종).
@@ -3929,6 +3929,43 @@ impl TextBox {
         state
     }
 
+    /// 줄 `li`를 **시작할 때의** 구문 상태(접지 않는 모드) — 줄 상태 캐시를 그 줄까지 이어서. 캐시가 이 프레임 것이 아니면
+    /// (강조기 · 버퍼 판 · 조합 줄이 다름) `None`. 미니맵 열쇠가 "편집이 아래 행의 색을 바꿨는가"를 보는 데 쓴다(T-588 ⓔ).
+    fn hl_line_start_cached(
+        &self,
+        h: &Rc<dyn crate::highlight::Highlighter>,
+        rows: &Rows<'_>,
+        li: usize,
+    ) -> Option<u32> {
+        let buf = self.edit.buf();
+        let mut c = self.line_hl_cache.borrow_mut();
+        let fresh = c.hl_id == Rc::as_ptr(h).cast::<()>() as usize
+            && c.epoch == buf.epoch()
+            && c.seq == buf.change_seq()
+            && c.composed == rows.over.as_ref().map(|o| o.0)
+            && !c.states.is_empty();
+        if !(fresh && rows.wrapped.is_none() && li <= rows.len()) {
+            return None;
+        }
+        let mut spans: Vec<(usize, crate::highlight::TokenKind)> = Vec::new();
+        let mut state = c.states.last().copied().unwrap_or(0);
+        for l in c.states.len() - 1..li {
+            let live = rows.live_at(l);
+            c.line_end(
+                h.as_ref(),
+                buf,
+                l,
+                &rows.get(l).1,
+                live,
+                &mut state,
+                &mut spans,
+            );
+            c.states.push(state);
+            c.scanned += 1;
+        }
+        c.states.get(li).copied()
+    }
+
     fn logical_lines(text: &str) -> Vec<(usize, &str)> {
         let mut out = Vec::with_capacity(text.len() / 32 + 1);
         let mut line_start = 0usize; // 이 줄 첫 글자의 char 인덱스
@@ -6182,23 +6219,43 @@ impl TextBox {
                     .fold(0u64, |a, r| a.rotate_left(7) ^ row_hash(r.1));
                 u32::try_from(h & 0xFFFF_FFFF).unwrap_or(0)
             });
-            // 창 안의 줄이 바뀌었는가(변경 기록) — 앞 `cols`글자 밖의 편집도 아래 행의 색(블록 주석 이어짐)을 바꾼다. 창 위의 편집은
-            //   `hl_state`와 `hash`(줄이 밀림)가 잡는다. 접기 모드는 행 ≠ 줄이라 종전 그대로(행이 보기 폭에서 끊긴다).
+            // 창 안의 줄이 바뀌었는가(변경 기록) — 앞 `cols`글자 밖의 편집도 아래 행의 색(블록 주석 이어짐)을 바꾼다. 바뀐 줄 묶음의
+            //   **다음 줄을 시작할 때의 구문 상태**를 열쇠에 섞는다: 그 상태가 그대로면 아래 행의 색도 그대로라 다시 그리지 않는다
+            //   (긴 줄 끝에서 글자를 칠 때마다 미니맵을 다시 만들지 않는다 · 다음 줄이 창 밖이면 볼 것도 없다). 묶음 안 행의 글은
+            //   `hash`가, 창 위의 편집은 `hl_state`와 `hash`(줄이 밀림)가 잡는다. 접기 모드는 행 ≠ 줄이라 종전 그대로.
             let mm_tail = {
-                let (ep, seq, mut gen) = self.minimap_tail.get();
-                if self.highlighter.is_some() && rows_src.wrapped.is_none() {
-                    let (w0, w1) = (mm_start, mm_start + mm_rows);
-                    let hit = ep != tbuf.epoch()
-                        || tbuf.changes_since(seq).is_none_or(|mut it| {
-                            it.any(|ch| ch.first < w1 && ch.first + ch.inserted.max(1) > w0)
-                        });
-                    if hit {
-                        gen = gen.wrapping_add(1);
+                let (ep, seq, mut tail) = self.minimap_tail.get();
+                if let (Some(h), None) = (&self.highlighter, &rows_src.wrapped) {
+                    let (w0, w1) = (mm_start, (mm_start + mm_rows).min(n_rows));
+                    let changes = (ep == tbuf.epoch())
+                        .then(|| tbuf.changes_since(seq))
+                        .flatten()
+                        .map(|it| it.map(|ch| ch.first + ch.inserted).collect::<Vec<_>>());
+                    match changes {
+                        Some(list) => {
+                            let mut mixed: Option<u64> = None;
+                            for next in list.into_iter().filter(|l| (w0..w1).contains(l)) {
+                                let st = self.hl_line_start_cached(h, &rows_src, next);
+                                let m = mixed.get_or_insert(0xcbf2_9ce4_8422_2325);
+                                for v in [next as u64, st.map_or(u64::MAX, u64::from)] {
+                                    *m = (*m ^ v).wrapping_mul(0x0100_0000_01b3);
+                                }
+                                // 상태를 알 수 없으면(캐시가 이 프레임 것이 아님) 늘 다시 그리게 번호를 섞는다.
+                                if st.is_none() {
+                                    *m ^= tail.wrapping_add(1);
+                                }
+                            }
+                            if let Some(m) = mixed {
+                                tail = m;
+                            }
+                        }
+                        // 기록이 끊겼다(세대가 바뀜 · 기록이 버려짐) — 한 번 다시 그린다.
+                        None => tail = tail.wrapping_mul(31).wrapping_add(1),
                     }
                 }
                 self.minimap_tail
-                    .set((tbuf.epoch(), tbuf.change_seq(), gen));
-                gen
+                    .set((tbuf.epoch(), tbuf.change_seq(), tail));
+                tail
             };
             let key = MinimapKey {
                 start: mm_start,
