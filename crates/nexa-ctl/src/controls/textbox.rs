@@ -951,6 +951,280 @@ struct LineHlCache {
     /// 조합 중 글자를 끼워 계산한 줄(조합이 끝나면 그 줄부터 다시).
     composed: Option<usize>,
     scanned: u64,
+    /// 긴 줄([`LONG_LINE`] 이상)의 끝 상태와 줄 안 표식 — 그 줄 안의 편집 한 건은 바뀐 조각만 다시 훑는다(몇 개만 둔다).
+    long: Vec<LongEnd>,
+    /// 긴 줄을 **처음부터** 훑은 횟수(시험 · 진단 — 조각으로 끝난 편집은 세지 않는다).
+    long_full: u64,
+}
+
+/// 줄 안 표식 사이의 최소 간격(글자) — 괄호 쌍 표의 줄 안 체크포인트와 같은 값.
+const HL_MARK_CHARS: usize = 16_384;
+/// 줄 상태 캐시가 드는 긴 줄 항목 수 상한.
+const HL_LONG_MAX: usize = 8;
+
+/// 긴 줄 하나의 **끝 구문 상태**와 줄 안 표식(nexa-sql T-555 아) — 버퍼의 글(조합 글 없음) 기준. 표식 = 주석 · 문자열 밖이고
+/// 바로 앞 글자가 공백 · 탭(그 앞은 백슬래시가 아님)인 자리 = 그 자리의 상태는 0이고, 조각 스캔을 지원하는 강조기
+/// ([`crate::highlight::Highlighter::fragment_scan`])는 거기서 다시 토큰화해도 줄 전체를 토큰화한 결과의 뒤쪽과 같다. 그 줄 안의
+/// 편집 한 건은 편집 앞 표식부터 편집 뒤 표식까지의 조각만 훑어, 조각 끝이 깨끗하면(상태 0 · 마지막 구간이 주석 · 문자열 아님)
+/// 줄 끝 상태는 옛 값 그대로다.
+#[derive(Debug, Clone)]
+struct LongEnd {
+    line: usize,
+    /// 줄을 시작할 때의 상태 · 끝냈을 때의 상태.
+    start: u32,
+    end: u32,
+    /// 줄의 글자 수 · 바이트 수.
+    chars: usize,
+    bytes: usize,
+    /// 표식 (줄 안 글자 오프셋, 바이트 오프셋) — 오름차순. 조각 스캔을 지원하지 않거나 줄 전체가 구분자 줄이면 비어 있다.
+    marks: Vec<(usize, usize)>,
+    /// 조각으로 이어 훑어도 되는 줄인가(조각 스캔 지원 + 구분자 줄 아님).
+    frag: bool,
+}
+
+impl LongEnd {
+    /// `spans`(= `text`의 구조 스팬 · `text`는 줄 안 (글자 `base_c`, 바이트 `base_b`)에서 시작)에서 표식 자리를 `out`에 덧붙인다.
+    /// 직전 표식(`last`)에서 [`HL_MARK_CHARS`] 이상 떨어진 자리만 · 조각의 첫 글자 자리는 보지 않는다(앞 글자를 모른다).
+    fn collect(
+        text: &str,
+        spans: &[(usize, crate::highlight::TokenKind)],
+        (base_c, base_b): (usize, usize),
+        mut last: usize,
+        out: &mut Vec<(usize, usize)>,
+    ) -> usize {
+        use crate::highlight::TokenKind;
+        let mut it = spans.iter();
+        let (mut left, mut plain) = (0usize, true);
+        // 앞 글자 · 그 앞 글자 · 앞 글자가 주석 · 문자열 밖인가.
+        let (mut p1, mut p2, mut p1_plain) = ('\0', '\0', false);
+        let mut n = 0usize;
+        for (i, (bi, ch)) in text.char_indices().enumerate() {
+            while left == 0 {
+                match it.next() {
+                    Some(&(len, kind)) => {
+                        left = len;
+                        plain = !matches!(kind, TokenKind::Comment | TokenKind::Str);
+                    }
+                    None => {
+                        left = usize::MAX;
+                        plain = true;
+                    }
+                }
+            }
+            if i > 0
+                && base_c + i >= last + HL_MARK_CHARS
+                && p1_plain
+                && matches!(p1, ' ' | '\t')
+                && p2 != '\\'
+            {
+                last = base_c + i;
+                out.push((base_c + i, base_b + bi));
+            }
+            (p2, p1, p1_plain) = (p1, ch, plain);
+            left -= 1;
+            n = i + 1;
+        }
+        n
+    }
+
+    /// 줄 전체를 `start` 상태에서 훑는다.
+    fn scan(
+        h: &dyn crate::highlight::Highlighter,
+        line: usize,
+        text: &str,
+        start: u32,
+        spans: &mut Vec<(usize, crate::highlight::TokenKind)>,
+    ) -> Self {
+        let mut end = start;
+        spans.clear();
+        h.structure_spans(text, &mut end, spans);
+        let frag = h.fragment_scan() && !h.is_delimiter_line(text);
+        let mut marks = Vec::new();
+        let chars = if frag {
+            Self::collect(text, spans, (0, 0), 0, &mut marks)
+        } else {
+            text.chars().count()
+        };
+        Self {
+            line,
+            start,
+            end,
+            chars,
+            bytes: text.len(),
+            marks,
+            frag,
+        }
+    }
+
+    /// 이 줄 안에서 글자 `at`부터 `del`글자를 지우고 `ins`글자를 넣은 뒤(`text` = 새 글)의 항목 — 조각만 훑어 정할 수 있을 때.
+    /// `None` = 처음부터 다시 훑어야 한다(조각 스캔 미지원 · 새 글이 구분자 줄 · 길이 불일치 · 조각 끝이 깨끗하지 않음).
+    fn edited(
+        &self,
+        h: &dyn crate::highlight::Highlighter,
+        text: &str,
+        (at, del, ins): (usize, usize, usize),
+        spans: &mut Vec<(usize, crate::highlight::TokenKind)>,
+    ) -> Option<Self> {
+        use crate::highlight::TokenKind;
+        if !self.frag || at + del > self.chars || h.is_delimiter_line(text) {
+            return None;
+        }
+        let chars = self.chars + ins - del;
+        // 바이트 차이(뒤 표식의 새 바이트 자리).
+        let (nb, ob) = (text.len(), self.bytes);
+        // 편집 앞의 마지막 표식(없으면 줄 시작 = 줄의 시작 상태에서).
+        let k0 = self.marks.partition_point(|m| m.0 <= at);
+        let (c0, b0, st0) = match k0.checked_sub(1).map(|k| self.marks[k]) {
+            Some((c, b)) => (c, b, 0u32),
+            None => (0, 0, self.start),
+        };
+        // 편집 뒤의 첫 표식 — 새 글에서도 앞 글자가 공백 · 탭이고 그 앞이 백슬래시가 아닌 것.
+        let bytes = text.as_bytes();
+        let k1 = (self.marks.partition_point(|m| m.0 < at + del)..self.marks.len()).find(|&k| {
+            let b = (self.marks[k].1 + nb).saturating_sub(ob);
+            b >= 1
+                && b <= nb
+                && matches!(bytes[b - 1], b' ' | b'\t')
+                && !(b >= 2 && bytes[b - 2] == b'\\')
+        });
+        let b1 = k1.map_or(nb, |k| (self.marks[k].1 + nb).saturating_sub(ob));
+        if b0 > b1 || !text.is_char_boundary(b0) || !text.is_char_boundary(b1) {
+            return None;
+        }
+        let mut st = st0;
+        spans.clear();
+        h.fragment_spans(&text[b0..b1], false, &mut st, spans);
+        let end = match k1 {
+            Some(_) => {
+                let clean = st == 0
+                    && !spans
+                        .last()
+                        .is_some_and(|s| matches!(s.1, TokenKind::Comment | TokenKind::Str));
+                if !clean {
+                    return None;
+                }
+                self.end
+            }
+            None => st,
+        };
+        let mut marks: Vec<(usize, usize)> = self.marks[..k0].to_vec();
+        // 조각 안의 새 표식(조각이 길어졌을 때 다시 나눈다) — 뒤 표식과도 간격을 지킨다.
+        let from = marks.len();
+        Self::collect(&text[b0..b1], spans, (c0, b0), c0, &mut marks);
+        if let Some(k) = k1 {
+            let c1 = self.marks[k].0 + ins - del;
+            while marks.len() > from && marks.last().is_some_and(|m| m.0 + HL_MARK_CHARS > c1) {
+                marks.pop();
+            }
+            marks.extend(
+                self.marks[k..]
+                    .iter()
+                    .map(|&(c, b)| (c + ins - del, (b + nb).saturating_sub(ob))),
+            );
+        }
+        Some(Self {
+            line: self.line,
+            start: self.start,
+            end,
+            chars,
+            bytes: nb,
+            marks,
+            frag: true,
+        })
+    }
+}
+
+impl LineHlCache {
+    /// 변경 기록을 긴 줄 항목에 반영한다(줄 시작 상태 `states`를 자르기 **전에** 부른다): 그 줄 안의 편집 한 건(줄 수 불변)이면
+    /// 조각만 다시 훑어 고치고, 그 밖이면 바뀐 줄부터의 항목을 버린다. `None` = 기록이 이어지지 않는다 = 전부 버린다.
+    fn sync_long(
+        &mut self,
+        h: &dyn crate::highlight::Highlighter,
+        buf: &TextBuf,
+        changes: Option<&[crate::edit::LineChange]>,
+    ) {
+        let Some(list) = changes else {
+            self.long.clear();
+            return;
+        };
+        if let [ch] = list {
+            if ch.removed == 1 && ch.inserted == 1 {
+                if let Some(k) = self.long.iter().position(|e| e.line == ch.first) {
+                    let ls = buf.line_start(ch.first);
+                    let text = buf.line_text(ch.first);
+                    let mut spans = Vec::new();
+                    let next = ch.at.checked_sub(ls).and_then(|at| {
+                        self.long[k].edited(h, &text, (at, ch.del, ch.ins), &mut spans)
+                    });
+                    match next {
+                        Some(e) => self.long[k] = e,
+                        None => {
+                            self.long.remove(k);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        for ch in list {
+            self.long.retain(|e| e.line < ch.first);
+        }
+    }
+
+    /// 줄 `li`(글 = `text` · 시작 상태 = `*state`)를 지나 `*state`를 그 줄의 끝 상태로 — 긴 줄은 항목에서(없으면 버퍼의 줄을 한 번
+    /// 훑어 만든다). `composed` = 이 줄에 조합 글이 끼어 있다(줄 안 글자 자리 · 글자 수 · `text`는 끼운 글): 항목은 버퍼 글 그대로
+    /// 두고 조합 글을 "넣은 편집"으로 보아 조각만 훑는다.
+    #[allow(clippy::too_many_arguments)]
+    fn line_end(
+        &mut self,
+        h: &dyn crate::highlight::Highlighter,
+        buf: &TextBuf,
+        li: usize,
+        text: &str,
+        composed: Option<(usize, usize)>,
+        state: &mut u32,
+        spans: &mut Vec<(usize, crate::highlight::TokenKind)>,
+    ) {
+        if text.len() < LONG_LINE {
+            spans.clear();
+            h.structure_spans(text, state, spans);
+            return;
+        }
+        let k = match self
+            .long
+            .iter()
+            .position(|e| e.line == li && e.start == *state)
+        {
+            Some(k) => k,
+            None => {
+                self.long.retain(|e| e.line != li);
+                if self.long.len() >= HL_LONG_MAX {
+                    self.long.remove(0);
+                }
+                let e = if composed.is_some() {
+                    LongEnd::scan(h, li, &buf.line_text(li), *state, spans)
+                } else {
+                    LongEnd::scan(h, li, text, *state, spans)
+                };
+                self.long_full += 1;
+                self.long.push(e);
+                self.long.len() - 1
+            }
+        };
+        *state = match composed {
+            None => self.long[k].end,
+            Some((at, n)) => match self.long[k].edited(h, text, (at, 0, n), spans) {
+                Some(e) => e.end,
+                None => {
+                    let mut st = self.long[k].start;
+                    spans.clear();
+                    h.structure_spans(text, &mut st, spans);
+                    self.long_full += 1;
+                    st
+                }
+            },
+        };
+    }
 }
 
 /// 그릴 **행**의 원천 — 접지 않으면 버퍼의 줄이 곧 행이고(보이는 줄만 꺼낸다 · 조합 중 글자는 캐럿 줄 하나에만 끼운다),
@@ -1007,6 +1281,17 @@ impl Rows<'_> {
             Some(w) => w.get(i).map_or(0, |r| r.0),
             None => self.buf.line_start(i),
         }
+    }
+
+    /// 행 `i`에 조합 글이 끼어 있으면 (줄 안 글자 자리, 조합 글자 수) — 접지 않는 모드의 캐럿 줄.
+    fn live_at(&self, i: usize) -> Option<(usize, usize)> {
+        if self.wrapped.is_some() {
+            return None;
+        }
+        self.over
+            .as_ref()
+            .filter(|o| o.0 == i)
+            .map(|o| (o.3.saturating_sub(self.buf.line_start(i)), o.2))
     }
 
     /// 조합 글을 끼운 행인가(접지 않는 모드의 캐럿 줄 — 표시 글이 버퍼와 다르다).
@@ -3521,7 +3806,9 @@ impl TextBox {
         let hl_id = Rc::as_ptr(h).cast::<()>() as usize;
         let changes = (c.epoch == buf.epoch() && c.hl_id == hl_id && !c.states.is_empty())
             .then(|| buf.changes_since(c.seq))
-            .flatten();
+            .flatten()
+            .map(|it| it.collect::<Vec<_>>());
+        c.sync_long(h.as_ref(), buf, changes.as_deref());
         match changes {
             // 바뀐 첫 줄을 **시작할 때의** 상태까지는 그대로다.
             Some(list) => {
@@ -3548,9 +3835,18 @@ impl TextBox {
             let mut spans: Vec<(usize, crate::highlight::TokenKind)> = Vec::new();
             let mut state = c.states.last().copied().unwrap_or(0);
             for li in c.states.len() - 1..need {
-                spans.clear();
                 // 상태만 필요하다 = 낱말 분류 없는 구조 스캔(결과 상태는 `line_spans`와 같다 · 긴 줄에서 3~4배 싸다 · T-555).
-                h.structure_spans(&rows.get(li).1, &mut state, &mut spans);
+                //   긴 줄은 끝 상태 항목에서(그 줄 안의 편집 한 건은 조각만 다시 훑는다 · T-555 아).
+                let live = rows.live_at(li);
+                c.line_end(
+                    h.as_ref(),
+                    buf,
+                    li,
+                    &rows.get(li).1,
+                    live,
+                    &mut state,
+                    &mut spans,
+                );
                 c.states.push(state);
                 c.scanned += 1;
             }
@@ -3589,8 +3885,16 @@ impl TextBox {
         if fresh && rows.wrapped.is_none() && li < rows.len() {
             let mut state = c.states.last().copied().unwrap_or(0);
             for l in c.states.len() - 1..=li {
-                spans.clear();
-                h.structure_spans(&rows.get(l).1, &mut state, &mut spans);
+                let live = rows.live_at(l);
+                c.line_end(
+                    h.as_ref(),
+                    buf,
+                    l,
+                    &rows.get(l).1,
+                    live,
+                    &mut state,
+                    &mut spans,
+                );
                 c.states.push(state);
                 c.scanned += 1;
             }
@@ -3599,6 +3903,19 @@ impl TextBox {
                     return end;
                 }
             }
+            // 캐시의 시작 상태와 다르다(미니맵의 종전 시작 규칙 등) — 그 줄만 `start`에서(긴 줄 항목은 시작 상태별로 든다).
+            let mut state = start;
+            let live = rows.live_at(li);
+            c.line_end(
+                h.as_ref(),
+                buf,
+                li,
+                &rows.get(li).1,
+                live,
+                &mut state,
+                &mut spans,
+            );
+            return state;
         }
         let mut state = start;
         h.structure_spans(&rows.get(li).1, &mut state, &mut spans);
@@ -4379,7 +4696,9 @@ impl TextBox {
         let hl_id = Rc::as_ptr(h).cast::<()>() as usize;
         let changes = (c.epoch == buf.epoch() && c.hl_id == hl_id && !c.states.is_empty())
             .then(|| buf.changes_since(c.seq))
-            .flatten();
+            .flatten()
+            .map(|it| it.collect::<Vec<_>>());
+        c.sync_long(h.as_ref(), buf, changes.as_deref());
         match changes {
             Some(list) => {
                 for ch in list {
@@ -4402,9 +4721,8 @@ impl TextBox {
             let mut spans: Vec<(usize, crate::highlight::TokenKind)> = Vec::new();
             let mut state = c.states.last().copied().unwrap_or(0);
             for l in c.states.len() - 1..need {
-                spans.clear();
-                let line = buf.slice_string(buf.line_start(l), buf.line_end(l));
-                h.structure_spans(&line, &mut state, &mut spans);
+                let line = buf.line_text(l);
+                c.line_end(h.as_ref(), buf, l, &line, None, &mut state, &mut spans);
                 c.states.push(state);
                 c.scanned += 1;
             }
@@ -9770,6 +10088,260 @@ mod minimap_tests {
             assert_eq!(a.2, b.2);
             assert_eq!(a.2, top as u64, "화면 첫 줄까지만 훑는다");
         }
+    }
+
+    /// ★ nexa-sql T-555 아: 긴 줄의 끝 상태를 조각으로 고친 줄 상태 캐시 == 캐시 없이 처음부터 훑은 것. 긴 줄 둘 + 짧은 줄 본문에
+    /// 난수 편집(긴 줄 안 한 건 · 줄바꿈 넣기/지우기 · 다른 줄 · 열린 주석 · 인용부호 · 백슬래시 · 구분자)을 하고 매번 모든 줄의 시작
+    /// 상태를 대조한다. 조합 글(버퍼에 없는 글을 끼운 줄)도 같은 식으로 본다. 조각 스캔 미지원 강조기는 늘 처음부터(같은 결과).
+    #[test]
+    fn long_line_end_state_incremental_matches_full_scan() {
+        use crate::highlight::{Highlighter, SyntaxSpec};
+        let mut alt = SyntaxSpec::sql();
+        alt.name = "alt".into();
+        alt.line_comments = vec!["--".into(), "#".into()];
+        alt.block_comments = vec![("/*".into(), "*/".into()), ("{-".into(), "-}".into())];
+        alt.strings = vec!['\'', '"', '`'];
+        alt.escape_backslash = true;
+        alt.line_delimiters = vec!["/".into(), "GO".into()];
+        let mut spaced = SyntaxSpec::sql();
+        spaced.name = "spaced".into();
+        spaced.line_comments = vec!["-- ".into()];
+        assert!(alt.fragment_scan() && !spaced.fragment_scan());
+        let specs: Vec<(Rc<dyn Highlighter>, bool)> = vec![
+            (Rc::new(SyntaxSpec::sql()), true),
+            (Rc::new(alt), true),
+            (Rc::new(spaced), false),
+        ];
+        let base = [
+            "ab",
+            "x1",
+            " ",
+            " ",
+            " ",
+            "\t",
+            "(",
+            ")",
+            "''",
+            "1e-5",
+            "값",
+            "한글 ",
+            ";",
+            ",",
+            ":b",
+            "GO",
+            "/* c ( */",
+            "'s [ t'",
+            "\"q\"",
+            "select",
+        ];
+        let pieces = [
+            "ab",
+            " ",
+            " ",
+            "\t",
+            "'",
+            "''",
+            "\"",
+            "`",
+            "\\",
+            "\\ ",
+            "--",
+            "-- ",
+            "/*",
+            "*/",
+            "#",
+            "{-",
+            "-}",
+            "값",
+            "한글 ",
+            ";",
+            "GO",
+            "/",
+            "x y z",
+            " /* k */ ",
+            " 'q' ",
+        ];
+        let mut seed = 0x5eed_1234_u64;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (si, (h, frag)) in specs.iter().enumerate() {
+            let mut inv = Invalidations::default();
+            let mut t = TextBox::new("").with_multiline();
+            t.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+            t.set_highlighter(Some(h.clone()));
+            let mut long = |min: usize| {
+                let mut s = String::new();
+                while s.chars().count() < min {
+                    s.push_str(base[(rng() % base.len() as u64) as usize]);
+                }
+                s
+            };
+            let text = format!(
+                "select 1 /* open\nstill */ x\n{}\nmid 'a' -- c\n{}\ntail /* t */\nGO\nend",
+                long(40_000),
+                long(34_000 + si * 3_000)
+            );
+            t.set_text(&text);
+            // 기준 = 버퍼의 줄을 처음부터 구조 스캔.
+            let reference = |t: &TextBox| -> Vec<u32> {
+                let (mut st, mut sp, mut out) = (0u32, Vec::new(), vec![0u32]);
+                for line in t.text().split('\n') {
+                    sp.clear();
+                    h.structure_spans(line, &mut st, &mut sp);
+                    out.push(st);
+                }
+                out
+            };
+            let check = |t: &TextBox, tag: &str| {
+                let n = t.edit.buf().line_count();
+                let last = t.line_hl_state(h, n - 1);
+                let want = reference(t);
+                assert_eq!(last, want[n - 1], "{tag}");
+                assert_eq!(t.line_hl_cache.borrow().states[..n], want[..n], "{tag}");
+            };
+            check(&t, "first");
+            // ① 순한 편집(낱말 · 공백 · 닫힌 덩어리 넣기 · 조합 글 "가")은 조각 스캔 지원 강조기에서 **한 번도** 처음부터 훑지 않는다.
+            let full0 = t.line_hl_cache.borrow().long_full;
+            let calm = 40u64;
+            for step in 0..calm {
+                let li = if step % 2 == 0 { 2 } else { 4 };
+                let (ls, le) = (t.edit.buf().line_start(li), t.edit.buf().line_end(li));
+                let a = ls + (rng() % ((le - ls) as u64 + 1)) as usize;
+                let ins =
+                    ["ab", " ", "값", " x y ", "(1)", " /* k */ ", " 'q' "][(rng() % 7) as usize];
+                t.replace_range(a, a, ins, &mut inv);
+                check(&t, &format!("spec {si} calm {step}: {a} {ins:?}"));
+                let line = t.edit.buf().line_text(li).into_owned();
+                let at = (rng() % (line.chars().count() as u64 + 1)) as usize;
+                let bi = line.char_indices().nth(at).map_or(line.len(), |x| x.0);
+                let composed = format!("{}가{}", &line[..bi], &line[bi..]);
+                let start = t.line_hl_state(h, li);
+                let (mut st, mut sp) = (start, Vec::new());
+                t.line_hl_cache.borrow_mut().line_end(
+                    h.as_ref(),
+                    t.edit.buf(),
+                    li,
+                    &composed,
+                    Some((at, 1)),
+                    &mut st,
+                    &mut sp,
+                );
+                let mut want = start;
+                sp.clear();
+                h.structure_spans(&composed, &mut want, &mut sp);
+                assert_eq!(st, want, "spec {si} calm {step} preedit at {at}");
+            }
+            let full = t.line_hl_cache.borrow().long_full - full0;
+            if *frag {
+                assert_eq!(
+                    full, 0,
+                    "spec {si}: 순한 편집 {calm}번에 처음부터 훑음 {full}번"
+                );
+            } else {
+                assert!(
+                    full >= calm,
+                    "spec {si}: 미지원 강조기는 늘 처음부터 ({full})"
+                );
+            }
+            // ② 거친 편집(열린 주석 · 인용부호 · 줄 수 변화 포함) — 결과만 대조한다.
+            let steps = 160;
+            for step in 0..steps {
+                let buf_len = t.edit.buf().len();
+                let lines = t.edit.buf().line_count();
+                // 대부분 긴 줄(2 · 4번째) 안 · 가끔 아무 데나.
+                let (from, to, ins): (usize, usize, String) = match rng() % 10 {
+                    0 => {
+                        let a = (rng() % (buf_len as u64 + 1)) as usize;
+                        (a, (a + (rng() % 3) as usize).min(buf_len), "\n".into())
+                    }
+                    1 => {
+                        let a = (rng() % (buf_len as u64 + 1)) as usize;
+                        let b = (a + (rng() % 40) as usize).min(buf_len);
+                        (a, b, pieces[(rng() % pieces.len() as u64) as usize].into())
+                    }
+                    _ => {
+                        let li = if lines > 4 && rng() % 2 == 0 {
+                            4
+                        } else {
+                            2.min(lines - 1)
+                        };
+                        let (ls, le) = (t.edit.buf().line_start(li), t.edit.buf().line_end(li));
+                        let a = ls + (rng() % ((le - ls) as u64 + 1)) as usize;
+                        let b = (a + [0, 0, 1, 2, 30][(rng() % 5) as usize]).min(le);
+                        let mut ins = String::new();
+                        for _ in 0..rng() % 3 {
+                            ins.push_str(pieces[(rng() % pieces.len() as u64) as usize]);
+                        }
+                        (a, b, ins)
+                    }
+                };
+                t.replace_range(from, to, &ins, &mut inv);
+                let tag = format!("spec {si} step {step}: {from}..{to} {ins:?}");
+                check(&t, &tag);
+                // 조합 글: 긴 줄 항목에 "넣은 편집"으로 얹은 끝 상태 == 끼운 글을 처음부터 훑은 것(항목은 그대로).
+                let li = 2.min(t.edit.buf().line_count() - 1);
+                let line = t.edit.buf().line_text(li).into_owned();
+                if line.len() >= LONG_LINE {
+                    let at = (rng() % (line.chars().count() as u64 + 1)) as usize;
+                    let pre = ["ㄱ", "가", "각 ", "'", "/*"][(rng() % 5) as usize];
+                    let bi = line.char_indices().nth(at).map_or(line.len(), |x| x.0);
+                    let composed = format!("{}{pre}{}", &line[..bi], &line[bi..]);
+                    let start = t.line_hl_state(h, li);
+                    let (mut st, mut sp) = (start, Vec::new());
+                    let buf = t.edit.buf();
+                    t.line_hl_cache.borrow_mut().line_end(
+                        h.as_ref(),
+                        buf,
+                        li,
+                        &composed,
+                        Some((at, pre.chars().count())),
+                        &mut st,
+                        &mut sp,
+                    );
+                    let mut want = start;
+                    sp.clear();
+                    h.structure_spans(&composed, &mut want, &mut sp);
+                    assert_eq!(st, want, "{tag} preedit {pre:?} at {at}");
+                    check(&t, &format!("{tag} after preedit"));
+                }
+            }
+        }
+    }
+
+    /// T-555 아: 표식 바로 앞의 공백을 지워 두 글자 기호가 이어 붙는 편집(`/ *` → `/*`) — 그 표식은 새 글에서 앞 글자가 공백이
+    /// 아니므로 조각의 끝으로 쓰지 않는다(쓰면 조각이 `/`에서 깨끗하게 끝난 것으로 보여 끝 상태가 틀린다).
+    #[test]
+    fn long_line_end_state_rejects_a_mark_that_lost_its_space() {
+        let h: Rc<dyn crate::highlight::Highlighter> = Rc::new(crate::highlight::SyntaxSpec::sql());
+        let mut inv = Invalidations::default();
+        let mut t = TextBox::new("").with_multiline();
+        t.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+        t.set_highlighter(Some(h.clone()));
+        // 글자 16,383개(끝 = 공백) + `/` + 공백 + `*` … → 첫 표식이 `*` 자리(16,385)에 놓인다.
+        let head = "ab ".repeat(HL_MARK_CHARS / 3);
+        assert_eq!(head.len(), HL_MARK_CHARS - 1);
+        let long = format!("{head}/ * never closed {}", "cd ".repeat(8_000));
+        t.set_text(&format!("select 1\n{long}\nnext line\n"));
+        assert_eq!(t.line_hl_state(&h, 2), 0);
+        {
+            let c = t.line_hl_cache.borrow();
+            let e = c.long.iter().find(|e| e.line == 1).expect("긴 줄 항목");
+            assert_eq!(
+                e.marks.first(),
+                Some(&(HL_MARK_CHARS + 1, HL_MARK_CHARS + 1))
+            );
+            assert!(e.marks.len() >= 2);
+        }
+        let ls = t.edit.buf().line_start(1);
+        t.replace_range(ls + HL_MARK_CHARS, ls + HL_MARK_CHARS + 1, "", &mut inv);
+        assert_ne!(t.line_hl_state(&h, 2), 0, "`/*`가 열렸다 — 뒤 줄은 주석 안");
+        // 다시 띄우면 닫힌다.
+        t.replace_range(ls + HL_MARK_CHARS, ls + HL_MARK_CHARS, " ", &mut inv);
+        assert_eq!(t.line_hl_state(&h, 2), 0);
     }
 
     fn editor(lines: usize) -> TextBox {
