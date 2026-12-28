@@ -267,6 +267,8 @@ mod imp {
         fn PostMessageW(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> i32;
         fn SendMessageW(hwnd: Hwnd, msg: u32, w: usize, l: isize) -> isize;
         fn PostQuitMessage(code: i32);
+        fn SetTimer(hwnd: Hwnd, id: usize, ms: u32, proc: *const c_void) -> usize;
+        fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
         fn RegisterWindowMessageW(name: *const u16) -> u32;
         fn CreatePopupMenu() -> Handle;
@@ -305,10 +307,16 @@ mod imp {
 
     const WM_DESTROY: u32 = 0x0002;
     const WM_CLOSE: u32 = 0x0010;
+    const WM_TIMER: u32 = 0x0113;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_APP_CALLBACK: u32 = 0x8000 + 1; // Shell_NotifyIcon 콜백
     const WM_APP_UPDATE: u32 = 0x8000 + 2; // 호스트가 내용을 바꿨다(내용은 STATE에)
+    /// 셸이 등록을 받지 않았을 때 다시 넣어 보는 타이머 — 로그인 직후처럼 explorer가 아직 준비되지 않은 때
+    /// `NIM_ADD`가 거절된다(그 뒤 `TaskbarCreated`가 오지 않는 경우가 있다). 1초 간격으로 30번까지.
+    const RETRY_TIMER: usize = 1;
+    const RETRY_MS: u32 = 1000;
+    const RETRY_MAX: u32 = 30;
     const NIM_ADD: u32 = 0;
     const NIM_MODIFY: u32 = 1;
     const NIM_DELETE: u32 = 2;
@@ -329,6 +337,8 @@ mod imp {
     static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
     /// 셸이 아이콘 등록을 받아들였다.
     static SHOWN: AtomicBool = AtomicBool::new(false);
+    /// 다시 넣어 볼 남은 횟수(0 = 타이머 없음).
+    static RETRIES_LEFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -407,12 +417,31 @@ mod imp {
         let ok = unsafe { Shell_NotifyIconW(op, &mut nid) } != 0;
         if op == NIM_ADD {
             SHOWN.store(ok, Ordering::Release);
+            if ok {
+                stop_retry(hwnd);
+            } else if RETRIES_LEFT.load(Ordering::Acquire) == 0 {
+                // 처음 거절됐다 — 잠시 뒤 다시 넣어 본다(이미 세는 중이면 그대로 둔다).
+                RETRIES_LEFT.store(RETRY_MAX, Ordering::Release);
+                // SAFETY: 우리 창의 타이머 · 콜백 없이 `WM_TIMER`로 받는다.
+                unsafe {
+                    SetTimer(hwnd, RETRY_TIMER, RETRY_MS, core::ptr::null());
+                }
+            }
         }
         let prev = PREV_ICON.swap(icon, Ordering::AcqRel);
         if prev != 0 {
             // SAFETY: 우리가 만든 `HICON`이고 셸은 제 사본을 쓴다.
             unsafe {
                 DestroyIcon(prev);
+            }
+        }
+    }
+
+    fn stop_retry(hwnd: Hwnd) {
+        if RETRIES_LEFT.swap(0, Ordering::AcqRel) != 0 {
+            // SAFETY: 우리가 건 타이머.
+            unsafe {
+                KillTimer(hwnd, RETRY_TIMER);
             }
         }
     }
@@ -485,7 +514,21 @@ mod imp {
                 0
             }
             WM_APP_UPDATE => {
-                apply(hwnd, NIM_MODIFY);
+                // 아직 오르지 못한 아이콘은 고칠 것이 없다 — 다음 다시 넣기가 새 내용을 쓴다.
+                if SHOWN.load(Ordering::Acquire) {
+                    apply(hwnd, NIM_MODIFY);
+                }
+                0
+            }
+            WM_TIMER if w == RETRY_TIMER => {
+                let left = RETRIES_LEFT.load(Ordering::Acquire);
+                if left <= 1 || SHOWN.load(Ordering::Acquire) {
+                    // 다 써 봤다(여기서 또 넣어 보면 거절이 세기를 처음부터 다시 건다) — 그만둔다.
+                    stop_retry(hwnd);
+                } else {
+                    RETRIES_LEFT.store(left - 1, Ordering::Release);
+                    apply(hwnd, NIM_ADD);
+                }
                 0
             }
             WM_DESTROY => {
