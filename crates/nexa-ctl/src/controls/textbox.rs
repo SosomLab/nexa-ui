@@ -1149,28 +1149,72 @@ impl LineHlCache {
             self.long.clear();
             return;
         };
-        if let [ch] = list {
-            if ch.removed == 1 && ch.inserted == 1 {
-                if let Some(k) = self.long.iter().position(|e| e.line == ch.first) {
-                    let ls = buf.line_start(ch.first);
-                    let text = buf.line_text(ch.first);
-                    let mut spans = Vec::new();
-                    let next = ch.at.checked_sub(ls).and_then(|at| {
-                        self.long[k].edited(h, &text, (at, ch.del, ch.ins), &mut spans)
-                    });
-                    match next {
-                        Some(e) => self.long[k] = e,
-                        None => {
-                            self.long.remove(k);
-                        }
+        // ★ 줄 수가 그대로인 편집들뿐이면(타이핑) 항목마다 **그 줄의 편집들을 하나로 합쳐** 조각만 훑는다. 종전엔 기록이 정확히
+        //   한 건일 때만 그랬다 — 한 프레임에 두 타가 묶이면 항목을 버리고 줄 전체(2 MB)를 다시 훑었고, 그 프레임이 느려져 다음
+        //   프레임에도 타가 묶이는 식으로 느린 상태가 이어졌다(nexa-sql perf `type.line2m_tail` 이 실행에 따라 3~4배로 튐).
+        if !list.is_empty() && list.iter().all(|ch| ch.removed == 1 && ch.inserted == 1) {
+            let mut spans = Vec::new();
+            let mut k = 0;
+            while k < self.long.len() {
+                let line = self.long[k].line;
+                if !list.iter().any(|ch| ch.first == line) {
+                    // 다른 줄의 편집 — 줄 번호가 그대로라 항목도 그대로다(시작 상태가 달라졌으면 찾을 때 걸러진다).
+                    k += 1;
+                    continue;
+                }
+                // 앞 줄의 편집이 섞여 있으면 이 줄 편집들의 글자 자리(절대 좌표)를 지금의 줄 시작으로 풀 수 없다 → 버린다.
+                let ls = buf.line_start(line);
+                let merged = if list.iter().any(|ch| ch.first < line) {
+                    None
+                } else {
+                    Self::merge_edits(list.iter().filter(|ch| ch.first == line), ls)
+                };
+                let next = merged.and_then(|edit| {
+                    let text = buf.line_text(line);
+                    self.long[k].edited(h, &text, edit, &mut spans)
+                });
+                match next {
+                    Some(e) => {
+                        self.long[k] = e;
+                        k += 1;
+                    }
+                    None => {
+                        self.long.remove(k);
                     }
                 }
-                return;
             }
+            return;
         }
         for ch in list {
             self.long.retain(|e| e.line < ch.first);
         }
+    }
+
+    /// 같은 줄에 차례로 일어난 편집들(각각 그때의 글자 자리 `at`에서 `del`글자를 지우고 `ins`글자를 넣음)을 **하나의 편집**
+    /// (줄 안 자리, 지운 글자 수, 넣은 글자 수 — 옛 글 → 지금 글)으로 합친다. `ls` = 줄 시작 글자 인덱스. 편집들 사이에 낀
+    /// 안 바뀐 글자는 "지우고 같은 글자를 넣은 것"으로 품는다(조각이 그만큼 길어질 뿐). 편집이 없거나 자리가 줄 밖이면 `None`.
+    fn merge_edits<'a>(
+        edits: impl Iterator<Item = &'a crate::edit::LineChange>,
+        ls: usize,
+    ) -> Option<(usize, usize, usize)> {
+        // (시작 자리 = 옛 · 지금 좌표 공통, 옛 글의 끝, 지금 글의 끝)
+        let mut acc: Option<(usize, usize, usize)> = None;
+        for ch in edits {
+            let a = ch.at.checked_sub(ls)?;
+            acc = Some(match acc {
+                None => (a, a + ch.del, a + ch.ins),
+                Some((lo, old_hi, new_hi)) => {
+                    // 지금 좌표에서 이 편집이 앞 편집들의 범위 오른쪽으로 넘친 만큼은 옛 글에서도 그만큼 더 지운 것이다.
+                    let over = (a + ch.del).saturating_sub(new_hi);
+                    (
+                        lo.min(a),
+                        old_hi + over,
+                        new_hi.max(a + ch.del) - ch.del + ch.ins,
+                    )
+                }
+            });
+        }
+        acc.map(|(lo, old_hi, new_hi)| (lo, old_hi - lo, new_hi - lo))
     }
 
     /// 줄 `li`(글 = `text` · 시작 상태 = `*state`)를 지나 `*state`를 그 줄의 끝 상태로 — 긴 줄은 항목에서(없으면 버퍼의 줄을 한 번
@@ -10550,6 +10594,40 @@ mod minimap_tests {
                     full >= calm,
                     "spec {si}: 미지원 강조기는 늘 처음부터 ({full})"
                 );
+            }
+            // ①-2 한 프레임에 묶인 편집(그리기 사이에 같은 줄 2~4건 · 넣기 · 방금 넣은 것의 일부 지우기 = 겹침 · 다른 줄 섞임)도
+            //   하나로 합쳐 조각만 훑는다 — 종전엔 기록이 두 건이면 항목을 버리고 줄 전체를 다시 훑었다(느린 프레임 → 타가 또 묶임).
+            let full0 = t.line_hl_cache.borrow().long_full;
+            for step in 0..30u64 {
+                let li = if step % 2 == 0 { 2 } else { 4 };
+                for k in 0..2 + rng() % 3 {
+                    // 넷에 하나는 **뒤** 줄(짧은 줄)의 편집을 끼운다 — 줄 번호가 그대로라 긴 줄 항목은 살아야 한다.
+                    let li = if k == 1 && step % 4 == 3 { 5 } else { li };
+                    let (ls, le) = (t.edit.buf().line_start(li), t.edit.buf().line_end(li));
+                    let a = ls + (rng() % ((le - ls) as u64 + 1)) as usize;
+                    let ins = ["ab", " ", "값", " x y ", "(1)"][(rng() % 5) as usize];
+                    t.replace_range(a, a, ins, &mut inv);
+                    if rng() % 3 == 0 && ins != " " {
+                        t.replace_range(a, a + 1, "", &mut inv);
+                    }
+                }
+                check(&t, &format!("spec {si} batch {step}"));
+            }
+            let full = t.line_hl_cache.borrow().long_full - full0;
+            if *frag {
+                assert_eq!(full, 0, "spec {si}: 묶인 편집에 처음부터 훑음 {full}번");
+            }
+            // ①-3 묶인 거친 편집(아무 글자나 지우기 · 열린 주석 넣기 · 앞 줄 편집 섞임) — 결과만 대조한다.
+            for step in 0..40u64 {
+                for _ in 0..2 + rng() % 3 {
+                    let li = [0usize, 2, 2, 4, 4, 5][(rng() % 6) as usize];
+                    let (ls, le) = (t.edit.buf().line_start(li), t.edit.buf().line_end(li));
+                    let a = ls + (rng() % ((le - ls) as u64 + 1)) as usize;
+                    let b = (a + (rng() % 6) as usize).min(le);
+                    let ins = ["", "/*", "*/", "'", "--", " ", "값 "][(rng() % 7) as usize];
+                    t.replace_range(a, b, ins, &mut inv);
+                }
+                check(&t, &format!("spec {si} rough batch {step}"));
             }
             // ② 거친 편집(열린 주석 · 인용부호 · 줄 수 변화 포함) — 결과만 대조한다.
             let steps = 160;
