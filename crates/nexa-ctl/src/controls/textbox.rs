@@ -5389,7 +5389,15 @@ impl TextBox {
             if caret_px - hs < 0 {
                 hs = caret_px;
             }
-            hs = hs.clamp(0, max_hs);
+            // ★ 조합 중에는 상한을 캐럿까지 넓힌다(nexa-sql 12-28 실기): 내용 폭은 조합 글을 빼고 재므로 보기보다 긴 줄의 **끝**에서
+            //   조합하면 조합 글과 캐럿이 `max_hs` 너머 = 보기 오른쪽 끝 밖에 그려져 확정할 때까지 안 보였다(줄 길이와 무관 · 300자도).
+            //   스크롤바 범위(`ml_bars_w`)는 그대로 — 확정하면 내용 폭이 늘고, 취소하면 다음 그리기가 `max_hs`로 되돌린다.
+            let follow_max = if preedit_n > 0 {
+                max_hs.max(caret_px - avail)
+            } else {
+                max_hs
+            };
+            hs = hs.clamp(0, follow_max);
         }
         self.mhscroll.set(hs);
 
@@ -11436,5 +11444,106 @@ mod hangul_compose_tests {
         assert_eq!(tb.text(), "");
         tb.on_event(&InputEvent::Undo, &mut inv);
         assert_eq!(tb.text(), "", "되돌리기 기록도 지워졌다");
+    }
+
+    /// ★ 보기보다 긴 줄의 **끝**에서 조합해도 캐럿과 조합 글이 보기 안에 그려진다(nexa-sql 실기 12-28 A③) — 줄 길이(짧은 줄 ·
+    ///   긴 줄 경계 앞뒤 · 띠의 배수) × 줄 끝 글자 × 구간 그리기 × 글 종류. 종전엔 가로 스크롤 상한이 조합 글 폭을 빼고 잡혀
+    ///   조합 글이 보기 오른쪽 끝 바로 밖에서 시작했다(확정할 때까지 안 보임 · 줄 길이와 무관).
+    ///   `DIAG_LENS=2000000` 으로 길이를 바꿔 돌릴 수 있다(`-- --nocapture` 로 표).
+    #[test]
+    fn line_end_preedit_is_drawn_inside_the_view() {
+        let theme = Theme::dark();
+        let lens: Vec<usize> = std::env::var("DIAG_LENS")
+            .ok()
+            .map(|s| s.split(',').filter_map(|x| x.parse().ok()).collect())
+            .unwrap_or_else(|| vec![300, LONG_LINE - 1, LONG_LINE + 1, LONG_LINE * 3]);
+        println!("len\tkind\tend\twindow\tcaret0\tcaret1\tglyph\ths\tcaret_px\tview_r\tcontent_w\tmax_hs\tglyph_x");
+        for &n in &lens {
+            for (kind, unit) in [("ascii", "sel(a, [b]) from t; "), ("ko", "값(가나) abc; ")] {
+                for end in [' ', 'z'] {
+                    for window in [true, false] {
+                        let mut line: String = unit.chars().cycle().take(n - 1).collect();
+                        line.push(end);
+                        let text = format!("{line}\ns1 (a)\ns2 [b]\ns3\ns4");
+                        let mut t = TextBox::new("").with_multiline();
+                        t.long_window = window;
+                        let mut inv = Invalidations::default();
+                        t.set_bounds(Rect::new(0, 0, 950, 200), &mut inv);
+                        t.set_focused(true);
+                        t.set_text(&text);
+                        t.edit.set_caret(n, false);
+                        t.ml_user_scrolled = false;
+                        let paint = |t: &TextBox| {
+                            let mut rc = crate::controls::RecordCtx {
+                                line_h: 16,
+                                ..crate::controls::RecordCtx::default()
+                            };
+                            t.paint(&mut rc, &theme);
+                            rc
+                        };
+                        // 캐럿 = 첫 행 높이에 걸친 폭 3 이하 채움 가운데 보기(0..950) 안에 든 것.
+                        let caret_seen = |rc: &crate::controls::RecordCtx| {
+                            rc.fills
+                                .iter()
+                                .filter(|(r, _)| r.w > 0 && r.w <= 3 && r.h >= 10 && r.y < 30)
+                                .map(|(r, _)| r.x)
+                                .filter(|x| *x >= 0 && *x < 950)
+                                .max()
+                        };
+                        let rc0 = paint(&t);
+                        let c0 = caret_seen(&rc0);
+                        t.set_preedit("한", &mut inv);
+                        let rc1 = paint(&t);
+                        let c1 = caret_seen(&rc1);
+                        // 조합 글 '한'(본문에는 없는 글자) — 클립 안에 온전히 든 x.
+                        let mut gx_all: Vec<i32> = Vec::new();
+                        let mut gx_in: Option<i32> = None;
+                        let mut view_r = 0;
+                        for (x, _y, clip, s) in &rc1.texts {
+                            for (i, ch) in s.chars().enumerate() {
+                                if ch == '한' {
+                                    let w: i32 = s
+                                        .chars()
+                                        .take(i)
+                                        .map(|c| if c.is_ascii() { 7 } else { 14 })
+                                        .sum();
+                                    let gx = x + w;
+                                    gx_all.push(gx);
+                                    view_r = clip.x + clip.w;
+                                    if gx >= clip.x && gx + 7 <= clip.x + clip.w && clip.h > 0 {
+                                        gx_in = Some(gx);
+                                    }
+                                }
+                            }
+                        }
+                        let (cw, _) = t.ml_content.get();
+                        let caret_px = {
+                            let lay = t.line_lay.borrow();
+                            lay.first().and_then(|r| r.xs.last().copied()).unwrap_or(-1)
+                        };
+                        println!(
+                            "{n}\t{kind}\t{end:?}\t{window}\t{}\t{}\t{}\t{}\t{caret_px}\t{view_r}\t{cw}\t{}\t{gx_all:?}",
+                            c0.map_or("-".into(), |x| x.to_string()),
+                            c1.map_or("-".into(), |x| x.to_string()),
+                            gx_in.map_or("-".into(), |x| x.to_string()),
+                            t.mhscroll.get(),
+                            t.ml_bars_w.get() - 950,
+                        );
+                        let at = format!("{n} {kind} {end:?} window={window}");
+                        assert!(c0.is_some(), "조합 전 캐럿이 보기 안: {at}");
+                        assert!(c1.is_some(), "조합 중 캐럿이 보기 안: {at}");
+                        assert!(gx_in.is_some(), "조합 글이 클립 안: {at} {gx_all:?}");
+                        // 취소하면 다음 그리기가 상한으로 되돌린다(스크롤바 범위 밖에 남지 않는다).
+                        t.set_preedit("", &mut inv);
+                        let _ = paint(&t);
+                        assert_eq!(
+                            t.mhscroll.get(),
+                            t.ml_bars_w.get() - 950,
+                            "취소 뒤 상한: {at}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
