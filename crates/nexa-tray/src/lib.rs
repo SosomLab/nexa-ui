@@ -415,11 +415,14 @@ mod imp {
         nid.tip = tip_cells(&c.tooltip);
         // SAFETY: `nid`는 다 채운 지역 값이고 호출 동안만 쓰인다.
         let ok = unsafe { Shell_NotifyIconW(op, &mut nid) } != 0;
-        if op == NIM_ADD {
-            SHOWN.store(ok, Ordering::Release);
-            if ok {
-                stop_retry(hwnd);
-            } else if RETRIES_LEFT.load(Ordering::Acquire) == 0 {
+        if ok {
+            // 고치기(`NIM_MODIFY`)가 됐다는 것도 아이콘이 올라 있다는 뜻이다 — 셸이 느려 넣기의 답이 시간
+            // 안에 오지 않으면 아이콘은 올랐는데 넣기가 실패로 돌아올 수 있다.
+            SHOWN.store(true, Ordering::Release);
+            stop_retry(hwnd);
+        } else if op == NIM_ADD {
+            SHOWN.store(false, Ordering::Release);
+            if RETRIES_LEFT.load(Ordering::Acquire) == 0 {
                 // 처음 거절됐다 — 잠시 뒤 다시 넣어 본다(이미 세는 중이면 그대로 둔다).
                 RETRIES_LEFT.store(RETRY_MAX, Ordering::Release);
                 // SAFETY: 우리 창의 타이머 · 콜백 없이 `WM_TIMER`로 받는다.
@@ -514,10 +517,8 @@ mod imp {
                 0
             }
             WM_APP_UPDATE => {
-                // 아직 오르지 못한 아이콘은 고칠 것이 없다 — 다음 다시 넣기가 새 내용을 쓴다.
-                if SHOWN.load(Ordering::Acquire) {
-                    apply(hwnd, NIM_MODIFY);
-                }
+                // 오르지 못한 아이콘이면 실패할 뿐이다 — 다음 다시 넣기가 새 내용을 쓴다.
+                apply(hwnd, NIM_MODIFY);
                 0
             }
             WM_TIMER if w == RETRY_TIMER => {
@@ -527,7 +528,11 @@ mod imp {
                     stop_retry(hwnd);
                 } else {
                     RETRIES_LEFT.store(left - 1, Ordering::Release);
-                    apply(hwnd, NIM_ADD);
+                    // 먼저 고쳐 본다 — 되면 이미 올라 있던 것이다(넣기의 답만 늦었다). 안 되면 다시 넣는다.
+                    apply(hwnd, NIM_MODIFY);
+                    if !SHOWN.load(Ordering::Acquire) {
+                        apply(hwnd, NIM_ADD);
+                    }
                 }
                 0
             }
