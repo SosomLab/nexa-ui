@@ -3530,6 +3530,44 @@ impl TextBox {
         (at_top, at_mm)
     }
 
+    /// 줄 `li`를 **끝냈을 때의** 구문 상태(접지 않는 모드 · `start` = 그 줄을 시작할 때의 상태) — 긴 줄([`LONG_LINE`])을 토큰화하지
+    /// 않고 지나갈 때 다음 줄로 넘길 상태(T-555 미니맵 · T-588 ⓒ). 줄 상태 캐시([`Self::hl_states_lines`]가 이 프레임에 맞춰 둔 것)를
+    /// 그 줄까지 이어 `states[li + 1]`을 쓴다 — 캐시의 시작 상태가 `start`와 다르면(미니맵의 종전 시작 규칙 등) 그 줄만 직접 훑는다.
+    /// 어느 쪽이든 값 = `start`에서 그 줄을 구조 스캔한 결과. 그 줄(이상)을 편집하면 다음 호출이 줄 전체를 한 번 다시 훑는다.
+    fn hl_line_end(
+        &self,
+        h: &Rc<dyn crate::highlight::Highlighter>,
+        rows: &Rows<'_>,
+        li: usize,
+        start: u32,
+    ) -> u32 {
+        let buf = self.edit.buf();
+        let mut c = self.line_hl_cache.borrow_mut();
+        let mut spans: Vec<(usize, crate::highlight::TokenKind)> = Vec::new();
+        let fresh = c.hl_id == Rc::as_ptr(h).cast::<()>() as usize
+            && c.epoch == buf.epoch()
+            && c.seq == buf.change_seq()
+            && c.composed == rows.over.as_ref().map(|o| o.0)
+            && !c.states.is_empty();
+        if fresh && rows.wrapped.is_none() && li < rows.len() {
+            let mut state = c.states.last().copied().unwrap_or(0);
+            for l in c.states.len() - 1..=li {
+                spans.clear();
+                h.structure_spans(&rows.get(l).1, &mut state, &mut spans);
+                c.states.push(state);
+                c.scanned += 1;
+            }
+            if c.states.get(li) == Some(&start) {
+                if let Some(&end) = c.states.get(li + 1) {
+                    return end;
+                }
+            }
+        }
+        let mut state = start;
+        h.structure_spans(&rows.get(li).1, &mut state, &mut spans);
+        state
+    }
+
     fn logical_lines(text: &str) -> Vec<(usize, &str)> {
         let mut out = Vec::with_capacity(text.len() / 32 + 1);
         let mut line_start = 0usize; // 이 줄 첫 글자의 char 인덱스
@@ -5475,6 +5513,16 @@ impl TextBox {
                 let mut colors: Vec<Color> = vec![theme.text; lchars.len()];
                 // 긴 줄은 강조하지 않는다(줄 전체 토큰화가 페인트마다 돈다 · [`LONG_LINE`]).
                 let hl = self.highlighter.as_ref().filter(|_| !long_row);
+                // 강조는 생략해도 **줄 상태는 전진**시킨다(nexa-sql T-588 ⓒ) — 긴 줄 안에서 열리거나 닫힌 블록 주석을 뒤 줄이 알게.
+                //   뒤에 그릴 행이 있을 때만(한 줄 문서 = 0) · 값은 줄 상태 캐시에서(그 줄 이상을 편집한 뒤에만 줄 전체를 다시 훑는다).
+                if long_row
+                    && rows_src.wrapped.is_none()
+                    && li + 1 < n_rows.min(top + rows + extra_row)
+                {
+                    if let Some(h) = &self.highlighter {
+                        hl_state = self.hl_line_end(h, &rows_src, li, hl_state);
+                    }
+                }
                 if let Some(h) = hl {
                     if let Some(w) = rows_src.wrapped.as_deref().filter(|w| li < w.len()) {
                         // ★ 접기 모드(nexa-sql 사용자 11-14): 논리 줄 전체를 한 번 토큰화하고 조각은 자기 글자 몫만 쓴다 —
@@ -9510,6 +9558,53 @@ mod minimap_tests {
             .rfind(|((_, _, _, s), _)| s.contains("select"))
             .map(|(_, c)| *c);
         assert_eq!(last_select, Some(theme.syn_keyword));
+    }
+
+    /// ★ nexa-sql T-588 ⓒ: 긴 줄([`LONG_LINE`] 이상)은 강조하지 않고 지나가지만 **줄 상태는 전진**해야 한다 — 긴 줄 안에서 열린 블록
+    /// 주석이 같은 화면의 뒤 줄에 이어진다. 긴 줄이 화면 위로 나갔을 때(줄 상태 캐시가 이어 준다)와 뒤 줄 색이 같다.
+    #[test]
+    fn long_line_advances_highlight_state_for_following_rows() {
+        let theme = crate::theme::Theme::dark();
+        let colors = |top: usize| -> Vec<(String, Color)> {
+            let mut t = TextBox::new("").with_multiline();
+            let mut inv = Invalidations::default();
+            t.set_bounds(Rect::new(0, 0, 400, 300), &mut inv);
+            t.set_highlighter(Some(Rc::new(crate::highlight::SyntaxSpec::sql())));
+            let long = format!("select {}/* open", "ab 가나 cd, ".repeat(LONG_LINE / 4));
+            assert!(long.len() >= LONG_LINE);
+            t.set_text(&format!(
+                "{long}\nstill block */ update b\n{long}\nmore */ from t\n"
+            ));
+            t.vscroll.set(top);
+            t.ml_user_scrolled = true;
+            let mut rec = crate::RecordCtx::default();
+            t.paint(&mut rec, &theme);
+            ["still", "update", "more", "from"]
+                .iter()
+                .map(|word| {
+                    rec.texts
+                        .iter()
+                        .zip(&rec.text_colors)
+                        .find(|((_, _, _, s), _)| s.contains(word))
+                        .map(|((_, _, _, s), c)| (s.clone(), *c))
+                        .unwrap_or_else(|| panic!("no run with {word:?} (top {top})"))
+                })
+                .collect()
+        };
+        let on_screen = colors(0);
+        assert_eq!(
+            on_screen[0].1, theme.syn_comment,
+            "긴 줄에서 열린 주석: {on_screen:?}"
+        );
+        assert_eq!(on_screen[1].1, theme.syn_keyword, "닫힌 뒤: {on_screen:?}");
+        assert_eq!(
+            on_screen[2].1, theme.syn_comment,
+            "둘째 긴 줄 뒤: {on_screen:?}"
+        );
+        assert_eq!(on_screen[3].1, theme.syn_keyword, "{on_screen:?}");
+        // 긴 줄이 화면 위로 나가도 같은 색.
+        assert_eq!(colors(1), on_screen);
+        assert_eq!(colors(3)[2..], on_screen[2..]);
     }
 
     fn editor(lines: usize) -> TextBox {
