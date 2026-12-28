@@ -998,6 +998,20 @@ impl Rows<'_> {
         }
     }
 
+    /// 행의 시작 글자 인덱스(**버퍼 좌표** — 조합 글 수만큼 밀지 않은 값). 폭 캐시의 열쇠에만 쓴다: 조합 줄 뒤의 줄도 조합
+    /// 전과 같은 열쇠가 된다(그리기 · 선택 · 캐럿은 표시 좌표 [`Rows::start`]).
+    fn key_start(&self, i: usize) -> usize {
+        match &self.wrapped {
+            Some(w) => w.get(i).map_or(0, |r| r.0),
+            None => self.buf.line_start(i),
+        }
+    }
+
+    /// 조합 글을 끼운 행인가(접지 않는 모드의 캐럿 줄 — 표시 글이 버퍼와 다르다).
+    fn is_live(&self, i: usize) -> bool {
+        self.wrapped.is_none() && self.over.as_ref().is_some_and(|o| o.0 == i)
+    }
+
     /// 표시 좌표의 글자가 속한 행.
     fn row_of(&self, ch: usize) -> usize {
         if let Some(w) = &self.wrapped {
@@ -4917,7 +4931,14 @@ impl TextBox {
         // 폭 캐시 열쇠 = 글꼴(0의 폭) + 코드 표시 여부(바꾸면 같은 글의 폭이 달라진다).
         let font_key = ctx.text_width("0") * 2 + i32::from(self.invisible_codes);
         // 긴 줄의 캐럿 x = 띠 표에서 그 띠만 잰다(줄 전체 좌표 배열을 만들지 않는다 · T-555 2단계).
-        let caret_px = if caret_str.len() >= LONG_LINE && preedit_n == 0 {
+        // ★ 조합 중(T-555 다): 조합 글이 낀 캐럿 줄은 띠 표를 **캐시 없이 한 번** 새로 재서(조합 글이 바뀌어도 묵은 표가 없다)
+        //   캐럿 x와 아래 구간 그리기가 함께 쓴다 — 종전엔 줄 전체 좌표 배열(글자당 4바이트)을 페인트마다 두 번 만들었다.
+        let live_tab: Option<Rc<LongTab>> = (rows_src.is_live(caret_line)
+            && caret_str.len() >= LONG_LINE)
+            .then(|| Rc::new(LongTab::build(ctx, &caret_str)));
+        let caret_px = if let Some(tab) = &live_tab {
+            tab.x_at(ctx, &caret_str, caret_col)
+        } else if caret_str.len() >= LONG_LINE && preedit_n == 0 {
             self.long_tab(ctx, &caret_str, caret_start, font_key, true)
                 .x_at(ctx, &caret_str, caret_col)
         } else {
@@ -5287,10 +5308,21 @@ impl TextBox {
             // 긴 줄인지는 **줄 전체 길이**로 정한다 — 아래에서 구간으로 바꾼 뒤의 길이로 보면 구간이 짧아 구문 강조가 되살아난다
             //   (구간 첫머리의 문자열 · 주석 상태를 모른 채 칠해 색이 틀린다 · 12-10 화소 대조에서 발견).
             let long_row = line_str.len() >= LONG_LINE;
+            // ★ 조합 중에도 구간만 그린다(T-555 다 · 접지 않는 모드): 조합 글이 낀 줄 = 위에서 새로 잰 띠 표(캐시 없음) · 그 밖의
+            //   긴 줄 = 평소 캐시(열쇠의 줄 시작은 **버퍼 좌표** `key_start` — 조합 줄 뒤의 줄은 표시 좌표 `row_start`가 조합 글 수만큼
+            //   밀려 있다). 종전엔 조합 중이면 보이는 긴 줄 전부를 줄 전체로 재고 그렸다. 접기 모드의 조합은 종전 그대로.
+            let live_row = rows_src.is_live(li);
             let win_start;
             let (start_idx, line_str, line_len, w): (&usize, &str, usize, Rc<Vec<i32>>) =
-                if self.long_window && long_row && preedit_n == 0 {
-                    let tab = self.long_tab(ctx, line_str, row_start, font_key, true);
+                if self.long_window && long_row && (preedit_n == 0 || rows_src.over.is_some()) {
+                    let tab = match &live_tab {
+                        Some(t) if live_row => t.clone(),
+                        _ if live_row => Rc::new(LongTab::build(ctx, line_str)),
+                        _ => {
+                            let key_start = rows_src.key_start(li);
+                            self.long_tab(ctx, line_str, key_start, font_key, true)
+                        }
+                    };
                     let (c0, c1) = tab.window(ctx, line_str, vx0 - dx - avail, vx1 - dx + avail);
                     let (xs, (b0, b1)) = tab.span(ctx, line_str, c0, c1);
                     win_start = row_start + c0;
@@ -8814,6 +8846,220 @@ mod long_line_tests {
         let (win, full) = (carets(&mk(true)), carets(&mk(false)));
         assert!(full.is_empty(), "줄 전체로 그리면 캐럿은 화면 밖: {full:?}");
         assert_eq!(win, full, "구간 그리기도 같아야 한다");
+    }
+
+    /// 그린 것을 **화면에 보이는 것**으로 줄인 꼴 — 글자마다 (x, y, 글자, 색) · 채움 · 둥근 채움 · 외곽선. 줄 전체로 그리면 화면 밖
+    /// 글자까지 기록에 남으므로 클립에 걸친 글자만 남긴다(기록기의 글자 폭 = 7).
+    type Seen = (Vec<(i32, i32, char, String)>, Vec<String>);
+
+    fn seen(t: &TextBox, theme: &Theme) -> Seen {
+        let mut rc = crate::controls::RecordCtx {
+            line_h: 16,
+            ..crate::controls::RecordCtx::default()
+        };
+        t.paint(&mut rc, theme);
+        let mut glyphs = Vec::new();
+        for ((x, y, clip, text), col) in rc.texts.iter().zip(&rc.text_colors) {
+            for (i, ch) in text.chars().enumerate() {
+                let gx = x + 7 * i as i32;
+                if gx + 7 > clip.x && gx < clip.x + clip.w && clip.h > 0 {
+                    glyphs.push((gx, *y, ch, format!("{col:?}")));
+                }
+            }
+        }
+        glyphs.sort();
+        // 도형도 화면(상자) 안에 걸친 것만 — 줄 전체로 그리면 화면 밖 자리의 밑줄 채움이 기록에 남는다.
+        let on_screen = |r: &Rect| r.x < 400 && r.x + r.w > 0 && r.w > 0 && r.h > 0;
+        let mut shapes: Vec<String> = rc
+            .fills
+            .iter()
+            .filter(|f| on_screen(&f.0))
+            .map(|f| format!("fill {f:?}"))
+            .chain(
+                rc.round_rects
+                    .iter()
+                    .filter(|f| on_screen(&f.0))
+                    .map(|f| format!("round {f:?}")),
+            )
+            .chain(
+                rc.strokes
+                    .iter()
+                    .filter(|f| on_screen(&f.0))
+                    .map(|f| format!("stroke {f:?}")),
+            )
+            .collect();
+        shapes.sort();
+        (glyphs, shapes)
+    }
+
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// ★ T-555 다: 조합 중에도 긴 줄을 보이는 구간만 그린다 — 줄 전체로 그린 것(`long_window` 끔)과 화면에 보이는 글자 · 색 · 채움 ·
+    /// 캐럿 · 클릭 좌표가 같다. 조합 자리(조합 줄 앞 · 긴 줄의 앞 · 띠 경계 · 가운데 · 끝 · 뒤 줄) × 조합 글(1~3자 · 바뀜 · 취소) ×
+    /// ASCII · 한글 × 가로 스크롤(캐럿 따라감 · 사용자 스크롤 난수) × 찾기 표시 · 선택을 지우며 시작하는 조합.
+    #[test]
+    fn preedit_long_line_window_matches_full_paint() {
+        let theme = Theme::dark();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for (unit, unit2) in [
+            ("sel(a, [b]) from t; ", "x = (1); "),
+            ("값(가나) abc; ", "한글 [줄] 둘; "),
+        ] {
+            let long = unit.repeat(LONG_LINE * 3 / unit.chars().count() + 3);
+            let long2 = unit2.repeat(LONG_LINE * 2 / unit2.chars().count() + 1);
+            let text = format!("short ab\n{long}\nmid 가나\n{long2}\ntail");
+            let starts: Vec<usize> = std::iter::once(0)
+                .chain(
+                    text.chars()
+                        .enumerate()
+                        .filter(|(_, c)| *c == '\n')
+                        .map(|(i, _)| i + 1),
+                )
+                .collect();
+            let n1 = long.chars().count();
+            let mk = |window: bool, caret: usize, sel: usize| {
+                let mut t = TextBox::new("").with_multiline();
+                t.long_window = window;
+                let mut inv = Invalidations::default();
+                t.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+                t.set_focused(true);
+                t.set_text(&text);
+                t.set_find_marks(vec![
+                    (caret.saturating_sub(4), caret + 3),
+                    (starts[3] + 5, starts[3] + 9),
+                ]);
+                t.edit.set_caret(caret.saturating_sub(sel), false);
+                t.edit.set_caret(caret, true);
+                t
+            };
+            let spots = [
+                (0usize, 8usize),
+                (1, 0),
+                (1, 8),
+                (1, LONG_LINE - 1),
+                (1, LONG_LINE),
+                (1, LONG_LINE + 1),
+                (1, n1 / 2),
+                (1, n1 - 1),
+                (1, n1),
+                (2, 3),
+                (3, LONG_LINE + 17),
+            ];
+            for (k, (line, col)) in spots.into_iter().enumerate() {
+                let caret = starts[line] + col;
+                // 셋에 하나는 선택(긴 줄에 걸친 3000자)을 지우며 조합을 시작한다.
+                let sel = if k % 3 == 2 { 3000.min(col) } else { 0 };
+                let (mut a, mut b) = (mk(true, caret, sel), mk(false, caret, sel));
+                let mut inv = Invalidations::default();
+                for pre in ["ㄱ", "가", "각", "가나다", "가", ""] {
+                    let n = pre.chars().count();
+                    a.set_preedit(pre, &mut inv);
+                    b.set_preedit(pre, &mut inv);
+                    for round in 0..4 {
+                        // 0 = 캐럿을 따라간다 · 그 밖 = 사용자가 스크롤해 둔 자리(0 · 띠 경계 근처 · 아무 데나).
+                        let hs = match round {
+                            0 => None,
+                            1 => Some(0),
+                            2 => Some((LONG_LINE as i32) * 7 - 200 + (rng(&mut seed) % 400) as i32),
+                            _ => Some((rng(&mut seed) % (n1 as u64 * 7 + 900)) as i32),
+                        };
+                        for t in [&mut a, &mut b] {
+                            t.ml_user_scrolled = hs.is_some();
+                            if let Some(hs) = hs {
+                                t.mhscroll.set(hs);
+                            }
+                        }
+                        let tag = format!(
+                            "unit={unit:?} spot={line}:{col} sel={sel} pre={pre:?} hs={hs:?}"
+                        );
+                        let (sa, sb) = (seen(&a, &theme), seen(&b, &theme));
+                        assert_eq!(a.mhscroll.get(), b.mhscroll.get(), "{tag}");
+                        assert_eq!(sa.0, sb.0, "글자: {tag}");
+                        assert_eq!(sa.1, sb.1, "도형: {tag}");
+                        // 좌표: 행의 진짜 시작(표시 좌표) = 조합 줄까지는 버퍼 줄 시작 · 조합 줄 뒤는 조합 글 수만큼 밀린다.
+                        let (la, lb) = (a.line_lay.borrow().clone(), b.line_lay.borrow().clone());
+                        assert_eq!(la.len(), lb.len(), "{tag}");
+                        let caret_line = a.edit.buf().line_of(a.edit.caret());
+                        for (i, (ra, rb)) in la.iter().zip(&lb).enumerate() {
+                            let want =
+                                a.edit.buf().line_start(i) + if i > caret_line { n } else { 0 };
+                            assert_eq!(ra.row_start, want, "행 {i} 시작: {tag}");
+                            assert_eq!(rb.start_idx, want, "행 {i} 시작(줄 전체): {tag}");
+                            let off = ra.start_idx - ra.row_start;
+                            assert_eq!(off % LONG_LINE, 0, "구간 시작은 띠 눈금: {tag}");
+                            assert_eq!(
+                                ra.xs[..],
+                                rb.xs[off..off + ra.xs.len()],
+                                "행 {i} 좌표: {tag}"
+                            );
+                        }
+                        for x in (0..400).step_by(23) {
+                            for row in &la {
+                                let y = row.top + 2;
+                                assert_eq!(a.ml_caret_at(x, y), b.ml_caret_at(x, y), "x={x} {tag}");
+                            }
+                        }
+                        // 조합을 접으면(빈 조합 글) 조합한 적 없는 상자와 같다.
+                        if pre.is_empty() {
+                            let mut c = TextBox::new("").with_multiline();
+                            c.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+                            c.set_focused(true);
+                            c.set_text(&a.text());
+                            c.set_find_marks(a.find_marks.clone());
+                            c.edit.set_caret(a.edit.caret(), false);
+                            c.ml_user_scrolled = hs.is_some();
+                            c.mhscroll.set(a.mhscroll.get());
+                            c.vscroll.set(a.vscroll.get());
+                            assert_eq!(sa, seen(&c, &theme), "조합 취소 뒤: {tag}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// ★ T-555 다: 다른 줄에서 조합하는 동안 긴 줄의 띠 표는 **캐시 그대로**다(조합 줄 뒤의 긴 줄도 — 열쇠의 줄 시작은 버퍼 좌표) ·
+    /// 긴 줄 안에서 조합하면 그 줄의 표는 매번 새로 재되 캐시에 넣지 않는다(조합 글이 바뀌어도 묵은 표가 없다).
+    #[test]
+    fn preedit_keeps_long_line_tables_cached() {
+        let theme = Theme::dark();
+        let mut inv = Invalidations::default();
+        let mut t = TextBox::new("").with_multiline();
+        t.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+        t.set_focused(true);
+        let (long, long2) = (
+            "ab 가나 cd,".repeat(LONG_LINE / 2),
+            "xy(z) ".repeat(LONG_LINE),
+        );
+        t.set_text(&format!("short\n{long}\ntail\n{long2}"));
+        let tabs = |t: &TextBox| -> Vec<*const LongTab> {
+            t.long_w
+                .borrow()
+                .iter()
+                .map(|(_, w)| Rc::as_ptr(w))
+                .collect()
+        };
+        t.edit.set_caret(5, false);
+        t.paint(&mut ProbeCtx, &theme);
+        let before = tabs(&t);
+        assert_eq!(before.len(), 2, "보이는 긴 줄 둘의 표");
+        let tail = t.text().chars().count() - long2.chars().count() - 1;
+        for caret in [5, tail, 6 + 10, 6 + long.chars().count()] {
+            t.edit.set_caret(caret, false);
+            for pre in ["ㄱ", "가", "각", "가나"] {
+                t.set_preedit(pre, &mut inv);
+                t.paint(&mut ProbeCtx, &theme);
+                assert_eq!(tabs(&t), before, "caret={caret} pre={pre:?}");
+            }
+            t.set_preedit("", &mut inv);
+            t.paint(&mut ProbeCtx, &theme);
+            assert_eq!(tabs(&t), before, "조합 취소 뒤 caret={caret}");
+        }
     }
 
     /// 띠 표(T-555 2단계): 한글이 섞인 줄(바이트 ≠ 글자) · 띠 경계에 걸친 구간 · 끝 구간의 좌표와 바이트 범위가 줄 전체로 잰 것과 같다.
