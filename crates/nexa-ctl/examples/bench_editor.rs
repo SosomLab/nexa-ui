@@ -300,6 +300,8 @@ fn long_line_bench() {
             50_000usize,
         ),
         ("ko", "값 가나다 abc where x = 1; ", 74_075usize),
+        // 괄호가 많은 긴 줄(쌍 10만 개) — 쌍 표의 밀기 · 조립 비용이 얼마 남는지(nexa-sql T-555 사).
+        ("pairs", "f(a, [b]) ", 50_000usize),
     ] {
         let line = unit.repeat(reps);
         let chars = line.chars().count();
@@ -403,7 +405,8 @@ fn long_line_bench() {
         tb.set_focused(true);
         // `BENCH_LONG_FEATS=hl,ln,base,mm,occ,br|all` = 앱이 켜는 기능을 얹은 값(위 main의 둘째 인자와 같은 이름).
         let feats = std::env::var("BENCH_LONG_FEATS").unwrap_or_default();
-        let on = |f: &str| feats == "all" || feats.split(',').any(|x| x == f);
+        // `all`은 다른 이름과 함께 써도 된다(`all,nobr` = 전부 켜고 쌍 표만 끔).
+        let on = |f: &str| feats.split(',').any(|x| x == f || x == "all");
         // 끄는 스위치는 "all"에 딸려 오지 않는다(종전: all = nobr 까지 참 → "전부 켬"이 쌍 표를 끈 값이었다 · T-555 바-1).
         let off = |f: &str| feats.split(',').any(|x| x == f);
         if on("hl") {

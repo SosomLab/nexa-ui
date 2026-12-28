@@ -79,6 +79,29 @@ pub trait Highlighter: std::fmt::Debug {
     fn structure_spans(&self, line: &str, state: &mut u32, out: &mut Vec<(usize, TokenKind)>) {
         self.line_spans(line, state, out);
     }
+    /// 줄 안의 **조각**(한 구간)을 구조 스팬으로 — 쌍 표의 줄 안 체크포인트 재개가 부른다(nexa-sql T-555 사).
+    /// `whole_line` = 조각이 줄 전체인가(줄 전체를 보고 정하는 판정 — 줄 구분자 — 은 참일 때만 한다). `whole_line`이 거짓인
+    /// 호출은 [`Self::fragment_scan`]이 참인 강조기에만 온다. 기본 구현 = [`Self::structure_spans`].
+    fn fragment_spans(
+        &self,
+        frag: &str,
+        whole_line: bool,
+        state: &mut u32,
+        out: &mut Vec<(usize, TokenKind)>,
+    ) {
+        let _ = whole_line;
+        self.structure_spans(frag, state, out);
+    }
+    /// 조각 스캔을 지원하는가 — 참이면: 주석 · 문자열 밖이고 바로 앞 글자가 공백 · 탭인 자리에서 상태 0으로 다시 토큰화한 결과가
+    /// 줄 전체를 토큰화한 결과의 그 뒤쪽과 같다(왼쪽 문맥은 상태뿐 · 토큰이 공백을 걸치지 않는다). 줄 머리 글로 줄 전체의 종류를
+    /// 정하는 강조기는 거짓(기본) — 그런 강조기에는 쌍 표가 줄 안 체크포인트를 놓지 않는다.
+    fn fragment_scan(&self) -> bool {
+        false
+    }
+    /// 줄 전체가 구분자 줄(`/` · `GO` 홀로)인가 — 줄 전체를 보아야 하는 판정이라 조각 스캔과 섞지 않는다(기본 거짓).
+    fn is_delimiter_line(&self, _line: &str) -> bool {
+        false
+    }
     fn name(&self) -> &str;
     /// 이 구문에서 문자열 안의 **같은 인용부호 두 번**(`'O''Neil'` · `"a""b"`)이 한 글자 이스케이프인가 — 쌍 표([`super::PairTable`])가
     /// 그 자리를 문자열의 시작/끝으로 잡지 않게(nexa-sql 사용자 09-23 "SQL의 `''`는 `'` 하나를 전달하는 이스케이프 · 쌍 대상에서 제외").
@@ -367,10 +390,36 @@ impl Highlighter for SyntaxSpec {
     }
 
     fn line_spans(&self, line: &str, state: &mut u32, out: &mut Vec<(usize, TokenKind)>) {
-        self.spans_impl(line, state, out, true);
+        self.spans_impl(line, state, out, true, true);
     }
     fn structure_spans(&self, line: &str, state: &mut u32, out: &mut Vec<(usize, TokenKind)>) {
-        self.spans_impl(line, state, out, false);
+        self.spans_impl(line, state, out, false, true);
+    }
+    fn fragment_spans(
+        &self,
+        frag: &str,
+        whole_line: bool,
+        state: &mut u32,
+        out: &mut Vec<(usize, TokenKind)>,
+    ) {
+        self.spans_impl(frag, state, out, false, whole_line);
+    }
+    /// 규격의 기호 자료(주석 시작 · 끝 · 줄 주석 · 구분자 · 문자열 · 식별자 추가 글자 · 바인드 접두) 어디에도 공백류가 없을 때만 —
+    /// 있으면 기호가 공백 경계를 걸칠 수 있다(예: 공백을 품은 줄 주석 기호). 빈 기호(어디서나 맞는다)도 거짓.
+    fn fragment_scan(&self) -> bool {
+        let clean = |t: &str| !t.is_empty() && !t.chars().any(char::is_whitespace);
+        self.line_comments.iter().all(|t| clean(t))
+            && self
+                .block_comments
+                .iter()
+                .all(|(a, b)| clean(a) && clean(b))
+            && self.delimiters.iter().all(|t| clean(t))
+            && !self.strings.iter().any(|c| c.is_whitespace())
+            && !self.bind_prefix.iter().any(|c| c.is_whitespace())
+            && !self.ident_extra.chars().any(char::is_whitespace)
+    }
+    fn is_delimiter_line(&self, line: &str) -> bool {
+        self.is_line_delimiter(line)
     }
 }
 
@@ -383,6 +432,7 @@ impl SyntaxSpec {
         state: &mut u32,
         out: &mut Vec<(usize, TokenKind)>,
         classify: bool,
+        whole_line: bool,
     ) {
         let chars: Vec<char> = line.chars().collect();
         let n = chars.len();
@@ -414,7 +464,8 @@ impl SyntaxSpec {
             }
         }
         // ★ 260차: 줄에 홀로 있는 구분자(`/` · `GO`) = 줄 전체를 구분자로.
-        if i == 0 && self.is_line_delimiter(line) {
+        //   줄 전체를 보는 판정이라 줄의 조각(`whole_line` 거짓)에서는 하지 않는다 — 조각 "GO" + 공백은 구분자 줄이 아니다.
+        if i == 0 && whole_line && self.is_line_delimiter(line) {
             push_span(out, n, TokenKind::Delimiter);
             return;
         }

@@ -2611,6 +2611,7 @@ impl TextBox {
         self.pairs_rev.set(self.edit.rev());
         let buf = self.edit.buf();
         let (epoch0, seq0) = self.pairs_journal.get();
+        let mut one: Option<crate::edit::LineChange> = None;
         // ★ T-91(11-03): 변경 기록으로 **바뀐 줄 구간 `[lo, hi)`**(새 줄 번호 · 보수적)를 만든다 — 기록 하나 = `first`부터 `removed`줄이
         //   `inserted`줄로(그 뒤 줄은 번호만 밀림). 구간 앞은 옛 표 그대로, 구간 뒤는 옛 표와 **상태가 같아지는 첫 체크포인트에서
         //   멈춘다**(`PairTable::rebuild_lines` · 종전 = 끝까지 재스캔 → 2 MB 앞쪽 타이핑 50 ms/글자 · journal 11-03 §9).
@@ -2620,6 +2621,8 @@ impl TextBox {
             .map(|list| {
                 let (mut lo, mut hi, mut any) = (usize::MAX, 0usize, false);
                 for c in list {
+                    // 한 줄 안의 편집 한 건이면 글자 단위 수렴을 먼저 해 본다(둘째 건이 오면 버린다 · T-555 사).
+                    one = (!any && c.removed == 1 && c.inserted == 1).then_some(c);
                     any = true;
                     lo = lo.min(c.first);
                     if hi > c.first + c.removed {
@@ -2651,18 +2654,33 @@ impl TextBox {
             match (&*prev, region) {
                 (Some(old), Some((true, lo, hi))) => {
                     let hi = hi.min(n);
-                    Some(old.rebuild_lines(
-                        line_at,
-                        n,
-                        len,
-                        hl,
-                        self.bracket_opts.pairs,
-                        super::pairs::Region {
-                            lo,
-                            hi,
-                            end_char: buf.line_start(hi),
-                        },
-                    ))
+                    // ★ 긴 한 줄(T-555 사): 줄 전체가 아니라 편집 자리 앞 줄 안 체크포인트부터 수렴 지점까지만 다시 읽는다.
+                    let by_chars = one.and_then(|c| {
+                        old.rebuild_chars(
+                            line_at,
+                            n,
+                            len,
+                            hl,
+                            self.bracket_opts.pairs,
+                            c.first,
+                            buf.line_start(c.first.min(n.saturating_sub(1))),
+                            (c.at, c.del, c.ins),
+                        )
+                    });
+                    by_chars.or_else(|| {
+                        Some(old.rebuild_lines(
+                            line_at,
+                            n,
+                            len,
+                            hl,
+                            self.bracket_opts.pairs,
+                            super::pairs::Region {
+                                lo,
+                                hi,
+                                end_char: buf.line_start(hi),
+                            },
+                        ))
+                    })
                 }
                 _ => Some(super::pairs::PairTable::build_lines(
                     (0..n).map(line_at),
@@ -9059,6 +9077,75 @@ mod long_line_tests {
             t.set_preedit("", &mut inv);
             t.paint(&mut ProbeCtx, &theme);
             assert_eq!(tabs(&t), before, "조합 취소 뒤 caret={caret}");
+        }
+    }
+
+    /// ★ T-555 사: 긴 한 줄에 글자를 치고 지워도 편집기의 쌍 표(줄 안 체크포인트에서 글자 단위로 다시 읽는다)는 처음부터 만든
+    /// 표와 같다 — 줄 앞 · 가운데 · 끝 · 괄호와 인용부호를 넣는 편집 · 강조기 있음/없음.
+    #[test]
+    fn long_line_typing_keeps_pair_table_equal_to_full_build() {
+        use crate::controls::pairs::PairTable;
+        for hl in [false, true] {
+            let mut inv = Invalidations::default();
+            let mut t = TextBox::new("").with_multiline();
+            t.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+            t.set_focused(true);
+            if hl {
+                t.set_highlighter(Some(Rc::new(crate::SyntaxSpec::sql())));
+            }
+            let long = "sel(a, [b]) 'x y' from t; ".repeat(LONG_LINE * 12 / 26);
+            t.set_text(&format!("head (\n{long}\n) tail"));
+            let n = long.chars().count();
+            let splices0 = crate::controls::pairs::CHAR_SPLICES.with(std::cell::Cell::get);
+            assert!(t.pair_table().is_some());
+            for (k, at) in [7 + 3, 7 + n / 2, 7 + n - 2, 7 + n / 3, 7 + 20_000]
+                .into_iter()
+                .enumerate()
+            {
+                t.edit.set_caret(at, false);
+                for c in [']', 'x', ' ', '(', 'y', ')', '}', '\'', 'z', '-', '-'] {
+                    t.on_event(&InputEvent::Char { c, now_ms: 0 }, &mut inv);
+                    let text = t.text();
+                    let full =
+                        PairTable::build(&text, t.highlighter.as_deref(), t.bracket_opts.pairs);
+                    let inc = t.pair_table().expect("table");
+                    assert_eq!(inc.pairs, full.pairs, "hl={hl} k={k} c={c:?}");
+                    assert_eq!(inc.unmatched, full.unmatched, "hl={hl} k={k} c={c:?}");
+                }
+                for _ in 0..4 {
+                    t.on_event(
+                        &InputEvent::Char {
+                            c: '\u{8}',
+                            now_ms: 0,
+                        },
+                        &mut inv,
+                    );
+                    let full =
+                        PairTable::build(&t.text(), t.highlighter.as_deref(), t.bracket_opts.pairs);
+                    let inc = t.pair_table().expect("table");
+                    assert_eq!(inc.pairs, full.pairs, "hl={hl} k={k} backspace");
+                    assert_eq!(inc.unmatched, full.unmatched, "hl={hl} k={k} backspace");
+                }
+            }
+            // 괄호 하나를 지운다(스택이 달라져 다음 체크포인트에서 수렴하지 않는 편집) → 다시 넣는다.
+            for unit in [100usize, 900, 1_500] {
+                t.edit.set_caret(7 + 26 * unit + 4, false);
+                for c in ['\u{8}', '['] {
+                    t.on_event(&InputEvent::Char { c, now_ms: 0 }, &mut inv);
+                    let full =
+                        PairTable::build(&t.text(), t.highlighter.as_deref(), t.bracket_opts.pairs);
+                    let inc = t.pair_table().expect("table");
+                    assert_eq!(inc.pairs, full.pairs, "hl={hl} unit={unit} c={c:?}");
+                    assert_eq!(inc.unmatched, full.unmatched, "hl={hl} unit={unit} c={c:?}");
+                }
+            }
+            assert_ne!(t.text().chars().count(), n + 14, "편집이 실제로 들어갔다");
+            let splices =
+                crate::controls::pairs::CHAR_SPLICES.with(std::cell::Cell::get) - splices0;
+            assert!(
+                splices >= 20,
+                "hl={hl}: 글자 단위 수렴 {splices}번 — 편집기가 새 길을 타지 않는다"
+            );
         }
     }
 

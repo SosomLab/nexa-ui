@@ -148,6 +148,29 @@ impl PairOpts {
 
 /// 체크포인트 간격(줄) — 증분 재스캔은 바뀐 첫 줄 **앞**의 가장 가까운 체크포인트에서 시작한다(T-145 · 10-26).
 const CK_EVERY: usize = 64;
+/// ★ **줄 안 체크포인트** 간격(글자 · nexa-sql T-555 사): 이보다 긴 줄(바이트) 안에서는 직전 체크포인트(또는 줄 시작)에서 이만큼
+/// 지난 뒤의 첫 자격 자리에 체크포인트를 하나 더 놓는다 — 줄바꿈 없는 긴 한 줄을 편집할 때 줄 전체가 아니라 편집 자리 앞
+/// 체크포인트부터 수렴 지점까지만 다시 읽게([`PairTable::rebuild_chars`]). 자격 = 주석 · 문자열 구간 밖 + 바로 앞 글자가 공백 · 탭 +
+/// 그 앞 글자가 백슬래시 아님 + 강조기가 조각 스캔을 지원([`Highlighter::fragment_scan`]) + 줄 전체가 구분자 줄이 아님.
+/// 이보다 짧은 줄만 있는 본문의 체크포인트는 종전과 같다(64줄마다 줄 시작).
+const CK_CHARS: usize = 16_384;
+
+#[cfg(test)]
+thread_local! {
+    /// 시험: 글자 단위 수렴([`PairTable::rebuild_chars`])이 줄 안에서 멈춘 횟수.
+    pub(crate) static CHAR_SPLICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `col`번째 글자의 바이트 자리(줄 끝 = 글자 수와 같으면 바이트 길이 · 넘으면 `None`).
+fn byte_at(s: &str, col: usize) -> Option<usize> {
+    if s.is_ascii() {
+        return (col <= s.len()).then_some(col);
+    }
+    match s.char_indices().nth(col) {
+        Some((b, _)) => Some(b),
+        None => (s.chars().count() == col).then_some(s.len()),
+    }
+}
 
 /// 닫힌 쌍 한 건(스캔 순서 · open, close, kind, parent_open).
 type Done = (usize, usize, PairKind, Option<usize>);
@@ -167,12 +190,16 @@ struct Shift {
     char_delta: isize,
     len: usize,
     lines: usize,
+    /// 글자 단위 수렴(같은 줄 안): 이 옛 줄 번호의 줄 안 체크포인트는 줄 안 자리(`col`)도 `char_delta`만큼 민다.
+    col_line: Option<usize>,
 }
 
-/// 스캐너 상태 스냅숏 — `line`번째 줄을 읽기 **직전**의 상태.
+/// 스캐너 상태 스냅숏 — `line`번째 줄의 `col`번째 글자를 읽기 **직전**의 상태(`col` = 0 = 줄 시작 · 0보다 크면 줄 안
+/// 체크포인트 = 그 자리의 강조 상태는 늘 0).
 #[derive(Clone, Debug)]
 struct Checkpoint {
     line: usize,
+    col: usize,
     base: usize,
     state: u32,
     stack: Vec<(usize, PairKind)>,
@@ -222,6 +249,28 @@ struct Scanner<'a> {
     base: usize,
     line: usize,
     checkpoints: Vec<Checkpoint>,
+    /// 강조기가 조각 스캔을 지원하는가(강조기 없음 = 평문 = 지원).
+    frag_ok: bool,
+    /// 지금 줄 안에서 읽은 글자 수(`base` = 줄 시작 + `col`).
+    col: usize,
+    /// 줄 안 체크포인트 간격의 기준 자리 — 직전 체크포인트와 줄 시작 가운데 나중 것(글자 인덱스).
+    ck_from: usize,
+    /// 조각 경계의 왼쪽 문맥: (바로 앞 글자가 주석 · 문자열 밖의 공백 · 탭인가, 그 앞 글자가 백슬래시인가).
+    edge: (bool, bool),
+}
+
+/// 조각 하나를 버리고 되돌릴 때의 스캐너 상태([`Scanner::scan_frag`]가 "깨끗하지 않은 끝"을 돌려준 경우).
+struct Snap {
+    stack: Vec<(usize, PairKind)>,
+    floors: Vec<usize>,
+    done_len: usize,
+    unmatched_len: usize,
+    state: u32,
+    ck_len: usize,
+    base: usize,
+    col: usize,
+    ck_from: usize,
+    edge: (bool, bool),
 }
 
 impl<'a> Scanner<'a> {
@@ -242,7 +291,39 @@ impl<'a> Scanner<'a> {
             base: 0,
             line: 0,
             checkpoints: Vec::new(),
+            frag_ok: hl.is_none_or(Highlighter::fragment_scan),
+            col: 0,
+            ck_from: 0,
+            edge: (false, false),
         }
+    }
+
+    fn snap(&self) -> Snap {
+        Snap {
+            stack: self.stack.clone(),
+            floors: self.floors.clone(),
+            done_len: self.done.len(),
+            unmatched_len: self.unmatched.len(),
+            state: self.state,
+            ck_len: self.checkpoints.len(),
+            base: self.base,
+            col: self.col,
+            ck_from: self.ck_from,
+            edge: self.edge,
+        }
+    }
+
+    fn restore(&mut self, s: Snap) {
+        self.stack = s.stack;
+        self.floors = s.floors;
+        self.done.truncate(s.done_len);
+        self.unmatched.truncate(s.unmatched_len);
+        self.state = s.state;
+        self.checkpoints.truncate(s.ck_len);
+        self.base = s.base;
+        self.col = s.col;
+        self.ck_from = s.ck_from;
+        self.edge = s.edge;
     }
 
     /// 체크포인트에서 재개 — 그 앞 결과(`done`·`unmatched`·체크포인트)는 종전 표에서 잘라 온다.
@@ -261,13 +342,23 @@ impl<'a> Scanner<'a> {
         sc.state = ck.state;
         sc.base = ck.base;
         sc.line = ck.line;
+        sc.col = ck.col;
+        sc.ck_from = ck.base;
         sc.checkpoints = prev.checkpoints[..ck_idx].to_vec();
+        if ck.col > 0 {
+            // 줄 안 체크포인트에서 재개 — 줄 시작 체크포인트는 `scan_line`이 다시 찍지만 이것은 여기서 넣는다.
+            //   그 자리의 왼쪽 = 공백 · 탭이고 그 앞은 백슬래시가 아니다(자격).
+            sc.checkpoints.push(ck.clone());
+            sc.edge = (true, false);
+        }
         sc
     }
 
     fn checkpoint(&mut self) {
+        self.ck_from = self.base;
         self.checkpoints.push(Checkpoint {
             line: self.line,
+            col: self.col,
             base: self.base,
             state: self.state,
             stack: self.stack.clone(),
@@ -282,6 +373,19 @@ impl<'a> Scanner<'a> {
         if self.line % CK_EVERY == 0 {
             self.checkpoint();
         }
+        let allow = self.allow_inline(line);
+        self.scan_frag(line, true, true, allow);
+    }
+
+    /// 이 줄에 줄 안 체크포인트를 놓아도 되는가 — 긴 줄 + 조각 스캔 지원 + 줄 전체가 구분자 줄이 아님.
+    fn allow_inline(&self, line: &str) -> bool {
+        self.frag_ok && line.len() > CK_CHARS && !self.hl.is_some_and(|h| h.is_delimiter_line(line))
+    }
+
+    /// 줄의 **조각** 하나를 읽는다(줄 전체 = `whole_line` · `to_end` = 조각이 줄 끝에 닿는다). 돌려주는 값 = 조각 끝이
+    /// **깨끗한가**(강조 상태 0 · 마지막 구간이 주석 · 문자열이 아님 — 줄 끝에 닿으면 늘 참). 깨끗하지 않으면 부른 쪽이
+    /// [`Scanner::restore`]로 되돌리고 줄 끝까지 한 번에 다시 읽는다. `allow_ck` = 줄 안 체크포인트를 놓는다([`CK_CHARS`]).
+    fn scan_frag(&mut self, line: &str, whole_line: bool, to_end: bool, allow_ck: bool) -> bool {
         // ★ 문자열 안도 스캔한다(사용자 09-23 "' 안이라도 { " 등의 쌍을 보여 달라"): 열린 인용부호를 스택에 올려 **바닥**으로
         //   삼는다 — 문자열 안의 괄호는 그 문자열 안에서만 짝이 되고(바닥 아래로는 내려가지 않음), 문자열이 닫힐 때
         //   안에 남은 열림은 **조용히 버린다**(짝 없음 표시는 코드 층에서만 · `'('` 같은 문자열이 빨갛게 되지 않게).
@@ -292,30 +396,92 @@ impl<'a> Scanner<'a> {
         self.spans.clear();
         if let Some(h) = self.hl {
             // 주석 · 문자열 구간과 줄 끝 상태만 쓴다 → 낱말 분류를 건너뛰는 길로(긴 한 줄 편집마다의 비용 · T-555).
-            h.structure_spans(line, &mut self.state, &mut self.spans);
+            if whole_line {
+                h.structure_spans(line, &mut self.state, &mut self.spans);
+            } else {
+                h.fragment_spans(line, false, &mut self.state, &mut self.spans);
+            }
         } else {
             self.spans.push((self.chars.len(), TokenKind::Plain));
         }
         let chars = &self.chars;
-        let (stack, floors, done, unmatched) = (
+        let (stack, floors, done, unmatched, checkpoints) = (
             &mut self.stack,
             &mut self.floors,
             &mut self.done,
             &mut self.unmatched,
+            &mut self.checkpoints,
         );
+        let (base, line_no, col0, edge) = (self.base, self.line, self.col, self.edge);
+        let mut ck_from = self.ck_from;
+        // 줄 안 체크포인트: `i`번째 글자를 읽기 직전 — 간격이 찼고(싼 비교 먼저) 왼쪽 글자가 주석 · 문자열 밖의 공백 · 탭이며 그 앞이
+        //   백슬래시가 아닐 때. 그 자리의 강조 상태는 0이다(주석 밖). `prev_plain` = `i - 1`번째 글자가 주석 · 문자열 구간 밖인가.
+        let mut try_ck = |i: usize,
+                          prev_plain: bool,
+                          stack: &Vec<(usize, PairKind)>,
+                          floors: &Vec<usize>,
+                          done_len: usize,
+                          unmatched_len: usize| {
+            if !allow_ck || base + i < ck_from + CK_CHARS {
+                return;
+            }
+            let ok = if i == 0 {
+                edge.0 && !edge.1
+            } else {
+                prev_plain
+                    && matches!(chars[i - 1], ' ' | '\t')
+                    && !(i >= 2 && chars[i - 2] == '\\')
+            };
+            if ok {
+                ck_from = base + i;
+                checkpoints.push(Checkpoint {
+                    line: line_no,
+                    col: col0 + i,
+                    base: base + i,
+                    state: 0,
+                    stack: stack.clone(),
+                    floors: floors.clone(),
+                    done_len,
+                    unmatched_len,
+                });
+            }
+        };
+        let plain_mode = self.hl.is_none();
+        let mut prev_span_plain = true;
         let mut ci = 0usize;
         for &(n, kind) in &self.spans {
             let end = (ci + n).min(chars.len());
+            // 이 구간이 주석 · 문자열 밖인가(평문 모드는 구간이 하나뿐 = 밖).
+            let span_plain = plain_mode || !matches!(kind, TokenKind::Comment | TokenKind::Str);
             if matches!(kind, TokenKind::Comment) {
+                if end > ci {
+                    try_ck(
+                        ci,
+                        prev_span_plain,
+                        stack,
+                        floors,
+                        done.len(),
+                        unmatched.len(),
+                    );
+                    prev_span_plain = false;
+                }
                 ci = end;
                 continue;
             }
             // 인용부호가 구분자로 작동하는 곳 = 강조기의 문자열 토큰 · 평문 모드 전부.
-            let quotes_here = self.hl.is_none() || matches!(kind, TokenKind::Str);
+            let quotes_here = plain_mode || matches!(kind, TokenKind::Str);
             let mut i = ci;
             while i < end {
                 let c = chars[i];
-                let pos = self.base + i;
+                let pos = base + i;
+                try_ck(
+                    i,
+                    if i > ci { span_plain } else { prev_span_plain },
+                    stack,
+                    floors,
+                    done.len(),
+                    unmatched.len(),
+                );
                 let in_string = !floors.is_empty();
                 if quotes_here && matches!(c, '"' | '\'' | '`') && !(i > 0 && chars[i - 1] == '\\')
                 {
@@ -393,8 +559,32 @@ impl<'a> Scanner<'a> {
                 }
                 i += 1;
             }
+            if end > ci {
+                prev_span_plain = span_plain;
+            }
             ci = end;
         }
+        self.ck_from = ck_from;
+        let n = self.chars.len();
+        if !to_end {
+            // 조각 끝이 깨끗한가 — 상태 0이고 마지막 구간이 주석 · 문자열이 아니다(끝나지 않은 문자열 · 줄 주석은 조각 끝에 닿는다).
+            let clean = plain_mode
+                || (self.state == 0
+                    && !matches!(
+                        self.spans.last().map(|s| s.1),
+                        Some(TokenKind::Comment | TokenKind::Str)
+                    ));
+            if clean && n > 0 {
+                self.edge = (
+                    prev_span_plain && matches!(self.chars[n - 1], ' ' | '\t'),
+                    n >= 2 && self.chars[n - 2] == '\\',
+                );
+            }
+            self.base += n;
+            self.col += n;
+            return clean;
+        }
+        let (stack, floors) = (&mut self.stack, &mut self.floors);
         // ★ 줄 끝 재동기화(fail-over · 사용자 09-23): 평문, 그리고 문자열이 줄을 넘지 않는 구문(`strings_span_lines` = false ·
         //   SQL 규격)에서는 줄 끝에 남은 열린 인용부호와 그 안을 버리고 다음 줄은 코드 층에서 다시 시작한다 — 짝 없는 `'` 하나가
         //   파일 끝까지 짝을 뒤집어 놓지 않는다(JetBrains 렉서·Sublime 구문의 "문자열은 줄 끝에서 끝난다" 규칙).
@@ -404,8 +594,12 @@ impl<'a> Scanner<'a> {
             }
             floors.clear();
         }
-        self.base += chars.len() + 1;
+        self.base += n + 1;
         self.line += 1;
+        self.col = 0;
+        self.ck_from = self.base;
+        self.edge = (false, false);
+        true
     }
 
     fn finish(mut self) -> PairTable {
@@ -441,6 +635,7 @@ impl<'a> Scanner<'a> {
             char_delta,
             len,
             lines,
+            col_line,
         } = sh;
         let ck = &old.checkpoints[j];
         let done_off = self.done.len() as isize - ck.done_len as isize;
@@ -458,6 +653,11 @@ impl<'a> Scanner<'a> {
         self.checkpoints
             .extend(old.checkpoints[j..].iter().map(|c| Checkpoint {
                 line: (c.line as isize + line_delta) as usize,
+                col: if c.col > 0 && col_line == Some(c.line) {
+                    (c.col as isize + char_delta) as usize
+                } else {
+                    c.col
+                },
                 base: (c.base as isize + char_delta) as usize,
                 state: c.state,
                 stack: c.stack.iter().map(|&(p, k)| (map(p), k)).collect(),
@@ -642,9 +842,13 @@ impl PairTable {
     {
         let same = self.sig.1 == opts && self.sig.0.as_deref() == hl.map(Highlighter::name);
         let (lo, hi) = (changed.lo.min(line_count), changed.hi.min(line_count));
+        // **줄 시작** 체크포인트만 — 바뀐 첫 줄 이하의 마지막 것(줄 안 체크포인트는 건너뛴다: 줄 단위 길은 줄 처음부터 읽는다).
         let ck_idx = same
-            .then(|| self.checkpoints.partition_point(|c| c.line <= lo))
-            .and_then(|n| n.checked_sub(1));
+            .then(|| {
+                let n = self.checkpoints.partition_point(|c| c.line <= lo);
+                self.checkpoints[..n].iter().rposition(|c| c.col == 0)
+            })
+            .flatten();
         let Some(ck_idx) = ck_idx else {
             return Self::build_lines((0..line_count).map(&line_at), hl, opts);
         };
@@ -660,41 +864,202 @@ impl PairTable {
             }
         };
         let from = self.checkpoints[ck_idx].line;
-        let mut sc = Scanner::resume(hl, opts, self, ck_idx);
+        let sc = Scanner::resume(hl, opts, self, ck_idx);
+        let sh = Shift {
+            line_delta,
+            char_delta,
+            len,
+            lines: line_count,
+            col_line: None,
+        };
+        self.converge_lines(sc, &line_at, from, hi, sh, &map)
+    }
+
+    /// 줄 단위 수렴(T-91): `from`번째 줄부터 읽되 `hi`부터는 줄을 읽기 전에 옛 표의 같은 자리 **줄 시작** 체크포인트와 상태가
+    /// 같은지 보고, 같아지는 첫 자리에서 멈춰 나머지를 옛 결과로 잇는다. 스캐너는 `from`번째 줄의 시작에 있어야 한다.
+    fn converge_lines<'b, F>(
+        &self,
+        mut sc: Scanner<'_>,
+        line_at: &F,
+        from: usize,
+        hi: usize,
+        sh: Shift,
+        map: &dyn Fn(usize) -> usize,
+    ) -> PairTable
+    where
+        F: Fn(usize) -> Cow<'b, str>,
+    {
+        let (line_delta, char_delta) = (sh.line_delta, sh.char_delta);
         // 수렴 후보 = 옛 줄 번호가 `hi - line_delta` 이상인 첫 체크포인트부터 차례로.
         let mut j = self
             .checkpoints
             .partition_point(|c| (c.line as isize) < hi as isize - line_delta);
-        for l in from..line_count {
+        for l in from..sh.lines {
             if l >= hi {
                 let ol = l as isize - line_delta;
                 while j < self.checkpoints.len() && (self.checkpoints[j].line as isize) < ol {
                     j += 1;
                 }
-                if let Some(ck) = self.checkpoints.get(j).filter(|c| c.line as isize == ol) {
-                    let same_state = sc.state == ck.state
-                        && sc.floors == ck.floors
-                        && sc.base as isize == ck.base as isize + char_delta
-                        && sc.stack.len() == ck.stack.len()
-                        && sc
-                            .stack
-                            .iter()
-                            .zip(&ck.stack)
-                            .all(|(a, b)| a.1 == b.1 && a.0 == map(b.0));
-                    if same_state {
-                        let sh = Shift {
-                            line_delta,
-                            char_delta,
-                            len,
-                            lines: line_count,
-                        };
-                        return sc.splice(self, j, sh, &map);
+                if let Some(ck) = self
+                    .checkpoints
+                    .get(j)
+                    .filter(|c| c.line as isize == ol && c.col == 0)
+                {
+                    if Self::same_state(&sc, ck, char_delta, map) {
+                        return sc.splice(self, j, sh, map);
                     }
                 }
             }
             sc.scan_line(&line_at(l));
         }
         sc.finish()
+    }
+
+    /// 스캐너의 지금 상태가 옛 체크포인트(위치는 `map`으로 민 값)와 같은가 — 강조 상태 · 문자열 바닥 · 글자 위치 · 괄호 스택.
+    fn same_state(
+        sc: &Scanner<'_>,
+        ck: &Checkpoint,
+        char_delta: isize,
+        map: &dyn Fn(usize) -> usize,
+    ) -> bool {
+        sc.state == ck.state
+            && sc.floors == ck.floors
+            && sc.base as isize == ck.base as isize + char_delta
+            && sc.stack.len() == ck.stack.len()
+            && sc
+                .stack
+                .iter()
+                .zip(&ck.stack)
+                .all(|(a, b)| a.1 == b.1 && a.0 == map(b.0))
+    }
+
+    /// ★ nexa-sql T-555 사 — **글자 단위 수렴 재스캔**: 편집이 한 줄 안의 한 건(`line`번째 줄 · 줄 수 그대로 · 글자 인덱스 `at`에서
+    /// `del` 글자를 지우고 `ins` 글자를 넣음)일 때, 편집 자리 앞의 가장 가까운 체크포인트(줄 안 포함)에서 재개해 편집 뒤의 줄 안
+    /// 체크포인트 자리마다 끊어 읽고, 조각 끝이 깨끗하고 상태가 옛 체크포인트와 같아지는 첫 자리에서 멈춘다(나머지는 옛 결과를
+    /// 글자 수 차이만큼 밀어 붙인다). 줄 끝까지 수렴하지 못하면 줄 단위 수렴으로 이어 간다. 결과는 늘 [`PairTable::build`]와 **동일**.
+    /// 이 길을 탈 수 없으면(강조기 · 옵션이 다름 · 조각 스캔 미지원 강조기 · 편집 뒤의 줄 전체가 구분자 줄 · 크기 불일치) `None` —
+    /// 부른 쪽이 [`PairTable::rebuild_lines`]로 간다. `line_at(l)` = 새 본문의 `l`번째 줄 · `line_start` = 그 줄의 시작 글자 인덱스.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn rebuild_chars<'b, F>(
+        &self,
+        line_at: F,
+        line_count: usize,
+        len: usize,
+        hl: Option<&dyn Highlighter>,
+        opts: PairOpts,
+        line: usize,
+        line_start: usize,
+        (at, del, ins): (usize, usize, usize),
+    ) -> Option<PairTable>
+    where
+        F: Fn(usize) -> Cow<'b, str>,
+    {
+        let same = self.sig.1 == opts && self.sig.0.as_deref() == hl.map(Highlighter::name);
+        if !same
+            || !hl.is_none_or(Highlighter::fragment_scan)
+            || line_count != self.lines
+            || len + del != self.len + ins
+            || line >= line_count
+            || at < line_start
+        {
+            return None;
+        }
+        let text = line_at(line);
+        let text: &str = &text;
+        // 편집 뒤의 줄 전체가 구분자 줄이면 조각 스캔으로는 볼 수 없다 → 줄 단위 길(줄 전체 스캔).
+        if hl.is_some_and(|h| h.is_delimiter_line(text)) {
+            return None;
+        }
+        let ck_idx = self
+            .checkpoints
+            .partition_point(|c| c.base <= at)
+            .checked_sub(1)?;
+        let start = &self.checkpoints[ck_idx];
+        if start.line > line {
+            return None;
+        }
+        let char_delta = ins as isize - del as isize;
+        let map = move |p: usize| -> usize {
+            if p < at {
+                p
+            } else {
+                (p as isize + char_delta) as usize
+            }
+        };
+        let sh = Shift {
+            line_delta: 0,
+            char_delta,
+            len,
+            lines: line_count,
+            col_line: Some(line),
+        };
+        let mut sc = Scanner::resume(hl, opts, self, ck_idx);
+        // 체크포인트가 편집한 줄보다 앞 줄에 있으면 그 줄들은 그대로다 — 줄 안 체크포인트였으면 그 줄의 나머지부터, 이어서 줄 전체씩.
+        for l in start.line..line {
+            let prev = line_at(l);
+            if sc.col > 0 {
+                let from = byte_at(&prev, sc.col)?;
+                let allow = sc.allow_inline(&prev);
+                sc.scan_frag(&prev[from..], false, true, allow);
+            } else {
+                sc.scan_line(&prev);
+            }
+        }
+        if sc.col == 0 && sc.line % CK_EVERY == 0 {
+            sc.checkpoint();
+        }
+        let allow = sc.allow_inline(text);
+        // 글자 자리 → 바이트 자리(지금 자리에서 앞으로만 걷는다 · ASCII 줄은 같은 값).
+        let ascii = text.is_ascii();
+        let byte_of = |from_b: usize, from_c: usize, to_c: usize| -> Option<usize> {
+            if ascii {
+                return (to_c <= text.len()).then_some(to_c);
+            }
+            let rest = &text[from_b..];
+            match rest.char_indices().nth(to_c - from_c) {
+                Some((b, _)) => Some(from_b + b),
+                None => (rest.chars().count() == to_c - from_c).then_some(text.len()),
+            }
+        };
+        let mut cur_c = sc.col;
+        let mut cur_b = byte_at(text, cur_c)?;
+        // 수렴 후보 = 이 줄의, 옛 자리가 지운 구간 뒤(`at + del` 이상)인 줄 안 체크포인트 — 새 자리는 글자 수 차이만큼 민 곳.
+        let mut j = self.checkpoints.partition_point(|c| c.base < at + del);
+        while let Some(ck) = self
+            .checkpoints
+            .get(j)
+            .filter(|c| c.line == line && c.col > 0)
+        {
+            let new_c = (ck.col as isize + char_delta) as usize;
+            if new_c < cur_c {
+                j += 1;
+                continue;
+            }
+            let new_b = byte_of(cur_b, cur_c, new_c)?;
+            // 새 본문에서도 그 자리의 왼쪽이 공백 · 탭이고 그 앞이 백슬래시가 아니어야 한다(넣은 글의 끝이 닿는 경우).
+            let mut back = text[..new_b].chars().rev();
+            let boundary = matches!(back.next(), Some(' ' | '\t')) && back.next() != Some('\\');
+            if !boundary {
+                j += 1;
+                continue;
+            }
+            let snap = sc.snap();
+            if !sc.scan_frag(&text[cur_b..new_b], false, false, allow) {
+                // 조각 끝이 주석 · 문자열 안 — 버리고 아래에서 줄 끝까지 한 번에.
+                sc.restore(snap);
+                break;
+            }
+            (cur_b, cur_c) = (new_b, new_c);
+            if Self::same_state(&sc, ck, char_delta, &map) {
+                #[cfg(test)]
+                CHAR_SPLICES.with(|c| c.set(c.get() + 1));
+                return Some(sc.splice(self, j, sh, &map));
+            }
+            j += 1;
+        }
+        sc.scan_frag(&text[cur_b..], cur_c == 0, true, allow);
+        Some(self.converge_lines(sc, &line_at, line + 1, line + 1, sh, &map))
     }
 
     /// 체크포인트 수(시험·벤치).
@@ -939,6 +1304,324 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 줄 머리 글자로 **줄 전체**의 종류를 정하는 흉내 강조기(조각 스캔 미지원 = 기본값) — `!`로 시작하는 줄은 통째로 주석.
+    #[derive(Debug)]
+    struct HeadHl(crate::highlight::SyntaxSpec);
+    impl Highlighter for HeadHl {
+        fn line_spans(&self, line: &str, state: &mut u32, out: &mut Vec<(usize, TokenKind)>) {
+            if line.starts_with('!') {
+                out.push((line.chars().count(), TokenKind::Comment));
+            } else {
+                self.0.line_spans(line, state, out);
+            }
+        }
+        fn name(&self) -> &str {
+            "head"
+        }
+        fn doubled_quote_escapes(&self) -> bool {
+            true
+        }
+        fn strings_span_lines(&self) -> bool {
+            false
+        }
+    }
+
+    /// 편집 한 건을 [`TextBox::ensure_pairs`]와 같은 차례로 표에 반영한다 — 한 줄 안의 편집이면 글자 단위 수렴을 먼저, 안 되면
+    /// 줄 단위 수렴. `cur` = 편집 뒤 본문 · `at`/`del`/`ins` = 글자 좌표 · `nl` = 지운 글이나 넣은 글에 개행이 있었나.
+    fn apply_edit(
+        table: &PairTable,
+        cur: &[char],
+        (at, del, ins): (usize, usize, usize),
+        nl: bool,
+        hl: Option<&dyn Highlighter>,
+        opts: PairOpts,
+    ) -> PairTable {
+        let s: String = cur.iter().collect();
+        let lines: Vec<&str> = s.split('\n').collect();
+        let (n, len) = (lines.len(), cur.len());
+        let lo = cur[..at].iter().filter(|&&c| c == '\n').count();
+        let line_start = cur[..at]
+            .iter()
+            .rposition(|&c| c == '\n')
+            .map_or(0, |i| i + 1);
+        let line_at = |l: usize| Cow::Borrowed(lines[l]);
+        if !nl {
+            if let Some(t) =
+                table.rebuild_chars(line_at, n, len, hl, opts, lo, line_start, (at, del, ins))
+            {
+                return t;
+            }
+        }
+        let hi = (cur[..at + ins].iter().filter(|&&c| c == '\n').count() + 1).min(n);
+        let end_char: usize = lines[..hi].iter().map(|l| l.chars().count() + 1).sum();
+        table.rebuild_lines(
+            line_at,
+            n,
+            len,
+            hl,
+            opts,
+            Region {
+                lo,
+                hi,
+                end_char: end_char.min(len),
+            },
+        )
+    }
+
+    /// ★ T-555 사 안전망: 긴 줄(줄 안 체크포인트)이 든 본문에 편집을 한 건씩 수백 번 — 매번 **증분 표 == 처음부터 만든 표**.
+    /// 규격 = SQL · JSON · plain · 변형 둘(백슬래시 이스케이프 · `{- -}` · 줄 구분자 셋) · 강조기 없음 · 조각 스캔 미지원 강조기 ·
+    /// 공백을 품은 줄 주석 기호(지원 = 거짓) × 옵션 둘. 편집 = 넣기 · 지우기 · 바꾸기(1~40자 · 구조 글자 · 개행 포함) ·
+    /// 자리 = 아무 데 · 체크포인트 바로 앞뒤 · 줄 맨 앞 · 맨 끝(구분자 줄 "GO" + 긴 공백 꼬리의 끝 포함).
+    #[test]
+    fn rebuild_chars_matches_full_build_randomly() {
+        rebuild_chars_random(40, 34_000, 16_000, 40, false);
+    }
+
+    /// 같은 시험의 무거운 판(긴 줄 4만~20만 자 · 편집 300번 · 몇 분) — 쌍 표 · 강조기를 고친 뒤 손으로 돌린다:
+    /// `cargo test -p nexa-ctl --lib rebuild_chars_heavy -- --ignored`.
+    #[test]
+    #[ignore = "몇 분 걸린다 — 쌍 표 · 강조기를 고친 뒤 손으로"]
+    fn rebuild_chars_heavy() {
+        rebuild_chars_random(300, 40_000, 160_000, 300, true);
+    }
+
+    /// `heavy`가 아니면 옵션 둘째 조합(모든 종류 · 문자열 안 안 봄)은 규격 셋에만 돌리고 긴 줄은 둘까지(시험 시간).
+    /// `steps` = 구성마다의 편집 수 · 긴 줄 길이 = `long_min` + 난수(`long_var` 미만) · `min_splices` = 글자 단위 수렴의 최소 횟수.
+    fn rebuild_chars_random(
+        steps: usize,
+        long_min: usize,
+        long_var: u64,
+        min_splices: usize,
+        heavy: bool,
+    ) {
+        use crate::highlight::SyntaxSpec;
+        let mut alt = SyntaxSpec::sql();
+        alt.name = "alt".into();
+        alt.line_comments = vec!["--".into(), "#".into()];
+        alt.block_comments = vec![("/*".into(), "*/".into()), ("{-".into(), "-}".into())];
+        alt.strings = vec!['\'', '"', '`'];
+        alt.escape_backslash = true;
+        alt.line_delimiters = vec!["/".into(), "GO".into(), "DELIMITER".into()];
+        let mut cs = alt.clone();
+        cs.name = "cs".into();
+        cs.case_insensitive = false;
+        // 공백을 품은 줄 주석 기호 → 조각 스캔 지원 = 거짓(줄 안 체크포인트 없음 = 종전 길).
+        let mut spaced = SyntaxSpec::sql();
+        spaced.name = "spaced".into();
+        spaced.line_comments = vec!["-- ".into()];
+        assert!(!spaced.fragment_scan() && alt.fragment_scan());
+        assert!(SyntaxSpec::sql().fragment_scan() && SyntaxSpec::json().fragment_scan());
+        let head = HeadHl(SyntaxSpec::sql());
+        assert!(!head.fragment_scan());
+        let hls: Vec<(Option<&dyn Highlighter>, bool)> = vec![
+            (None, true),
+            (Some(&alt), true),
+            (Some(&cs), true),
+            (Some(&spaced), false),
+            (Some(&head), false),
+        ];
+        let sql = SyntaxSpec::sql();
+        let (json, plain) = (SyntaxSpec::json(), SyntaxSpec::plain());
+        let mut hls = hls;
+        hls.push((Some(&sql), true));
+        hls.push((Some(&json), true));
+        hls.push((Some(&plain), true));
+        let pieces = [
+            "ab", "x1", " ", " ", " ", "\t", "(", ")", "(", ")", "[", "]", "{", "}", "<", ">", "'",
+            "''", "\"", "`", "\\", "--", "-- ", "/*", "*/", "#", "{-", "-}", "1e-5", "값", "한글 ",
+            ";", ",", ":b", "GO", "/", "!",
+        ];
+        // 본문을 만드는 재료 — 주석 · 문자열은 닫힌 덩어리로만(열어 둔 줄 주석 하나가 긴 줄의 나머지를 통째로 주석으로 만들면
+        //   줄 안 체크포인트가 생기지 않는다). 편집은 위의 `pieces` 전부를 쓴다(열린 주석 · 인용부호 포함).
+        let base = [
+            "ab",
+            "x1",
+            " ",
+            " ",
+            " ",
+            "\t",
+            "(",
+            ")",
+            "(",
+            ")",
+            "[",
+            "]",
+            "{",
+            "}",
+            "<",
+            ">",
+            "''",
+            "1e-5",
+            "값",
+            "한글 ",
+            ";",
+            ",",
+            ":b",
+            "GO",
+            "/* c ( */",
+            "'s [ t'",
+            "\"q\"",
+            "{- k -}",
+        ];
+        let mut seed = 0x6A09_E667_F3BC_C908u64;
+        let mut total_splices = 0usize;
+        for (hi_idx, &(hl, frag)) in hls.iter().enumerate() {
+            let all = PairOpts {
+                kinds: PairOpts::ALL,
+                in_strings: false,
+            };
+            let second = (heavy || hi_idx % 3 == 0).then_some(all);
+            for opts in std::iter::once(PairOpts::default()).chain(second) {
+                // 본문: 짧은 줄 · 긴 줄(4만~7만 자) 1~3개 · 구분자 + 긴 공백 꼬리 줄.
+                let mut cur: Vec<char> = Vec::new();
+                let long_lines = 1 + (rng(&mut seed) % if heavy { 3 } else { 2 }) as usize;
+                let push_line = |cur: &mut Vec<char>, seed: &mut u64, chars: usize| {
+                    let from = cur.len();
+                    while cur.len() - from < chars {
+                        cur.extend(base[(rng(seed) as usize) % base.len()].chars());
+                    }
+                    cur.push('\n');
+                };
+                push_line(&mut cur, &mut seed, 30);
+                for k in 0..long_lines {
+                    let long_n = long_min + (rng(&mut seed) % long_var) as usize;
+                    push_line(&mut cur, &mut seed, long_n);
+                    push_line(&mut cur, &mut seed, 12);
+                    let d = ["GO", "/", "DELIMITER"][k % 3];
+                    cur.extend(d.chars());
+                    cur.extend(std::iter::repeat_n(' ', 17_000));
+                    cur.push('\n');
+                }
+                push_line(&mut cur, &mut seed, 20);
+                cur.pop();
+                let s: String = cur.iter().collect();
+                let mut table = PairTable::build(&s, hl, opts);
+                let inline = table.checkpoints.iter().filter(|c| c.col > 0).count();
+                if frag {
+                    assert!(
+                        inline >= long_lines,
+                        "hl {hi_idx} 줄 안 체크포인트 {inline}"
+                    );
+                } else {
+                    assert_eq!(inline, 0, "조각 스캔 미지원 강조기는 줄 안 체크포인트 없음");
+                }
+                CHAR_SPLICES.with(|c| c.set(0));
+                for step in 0..steps {
+                    // 자리: 0 = 아무 데 · 1 = 체크포인트 앞뒤 · 2 = 줄 맨 앞/맨 끝.
+                    let at = match rng(&mut seed) % 4 {
+                        0 | 1 => (rng(&mut seed) as usize) % (cur.len() + 1),
+                        2 if !table.checkpoints.is_empty() => {
+                            let b = table.checkpoints
+                                [(rng(&mut seed) as usize) % table.checkpoints.len()]
+                            .base;
+                            (b + (rng(&mut seed) % 5) as usize)
+                                .saturating_sub(2)
+                                .min(cur.len())
+                        }
+                        _ => {
+                            let nls: Vec<usize> =
+                                (0..cur.len()).filter(|&i| cur[i] == '\n').collect();
+                            let p = nls[(rng(&mut seed) as usize) % nls.len()];
+                            (p + (rng(&mut seed) % 2) as usize).min(cur.len())
+                        }
+                    };
+                    // 넷에 셋은 한 줄 안의 편집(지우는 구간과 넣는 글에 개행 없음) · 나머지는 개행을 넣거나 지운다.
+                    let single = rng(&mut seed) % 4 != 0;
+                    let mut del = ((rng(&mut seed) as usize) % 41).min(cur.len() - at);
+                    if rng(&mut seed) % 3 == 0 {
+                        del = del.min(1);
+                    }
+                    if single {
+                        del = cur[at..at + del]
+                            .iter()
+                            .position(|&c| c == '\n')
+                            .unwrap_or(del);
+                    }
+                    let mut ins: Vec<char> = Vec::new();
+                    let want =
+                        (rng(&mut seed) % 41) as usize * usize::from(rng(&mut seed) % 4 != 0);
+                    while ins.len() < want {
+                        ins.extend(pieces[(rng(&mut seed) as usize) % pieces.len()].chars());
+                    }
+                    if !single && rng(&mut seed) % 2 == 0 {
+                        ins.push('\n');
+                    }
+                    let nl = cur[at..at + del].contains(&'\n') || ins.contains(&'\n');
+                    let ins_n = ins.len();
+                    cur.splice(at..at + del, ins);
+                    let inc = apply_edit(&table, &cur, (at, del, ins_n), nl, hl, opts);
+                    let s: String = cur.iter().collect();
+                    let full = PairTable::build(&s, hl, opts);
+                    assert_eq!(
+                        observable(&inc),
+                        observable(&full),
+                        "hl {hi_idx} · step {step} · at {at} del {del} ins {ins_n} nl {nl}"
+                    );
+                    assert!(
+                        inc.checkpoints.windows(2).all(|w| w[0].base < w[1].base),
+                        "step {step} 체크포인트 자리 증가"
+                    );
+                    assert_eq!((inc.len, inc.lines), (full.len, full.lines), "step {step}");
+                    table = inc;
+                }
+                let splices = CHAR_SPLICES.with(std::cell::Cell::get);
+                if frag {
+                    total_splices += splices;
+                } else {
+                    assert_eq!(
+                        splices, 0,
+                        "조각 스캔 미지원 강조기는 글자 단위 수렴을 타지 않는다"
+                    );
+                }
+            }
+        }
+        assert!(
+            total_splices > min_splices,
+            "글자 단위 수렴이 거의 없었다: {total_splices}"
+        );
+    }
+
+    /// ★ T-555 사(F): 긴 줄 "GO" + 공백 꼬리 + `x`에서 끝의 `x`를 지우면 줄이 **구분자 줄**로 바뀐다 — 조각 스캔으로는 볼 수 없으니
+    /// 줄 단위 길로 가서 처음부터 만든 표와 같아야 한다(반대 방향도). 구분자 줄에는 줄 안 체크포인트를 놓지 않는다.
+    #[test]
+    fn delimiter_line_edits_take_the_line_path() {
+        let mut spec = crate::highlight::SyntaxSpec::sql();
+        spec.line_delimiters = vec!["GO".into(), "/".into()];
+        let hl: Option<&dyn Highlighter> = Some(&spec);
+        let opts = PairOpts::default();
+        let tail = " ".repeat(40_000);
+        let delim = format!("( a\nGO{tail}\n) b");
+        let t0 = PairTable::build(&delim, hl, opts);
+        assert!(
+            t0.checkpoints.iter().all(|c| c.col == 0),
+            "구분자 줄엔 줄 안 체크포인트 없음"
+        );
+        // 구분자 줄 → 아님(꼬리 끝에 `(` 넣기) → 다시 구분자 줄(지우기).
+        let mut cur: Vec<char> = delim.chars().collect();
+        let at = 4 + 2 + 40_000;
+        cur.insert(at, '(');
+        let t1 = apply_edit(&t0, &cur, (at, 0, 1), false, hl, opts);
+        let s1: String = cur.iter().collect();
+        assert_eq!(
+            observable(&t1),
+            observable(&PairTable::build(&s1, hl, opts))
+        );
+        assert!(
+            t1.checkpoints.iter().any(|c| c.col > 0),
+            "보통 줄이 되면 줄 안 체크포인트"
+        );
+        cur.remove(at);
+        let before = CHAR_SPLICES.with(std::cell::Cell::get);
+        let t2 = apply_edit(&t1, &cur, (at, 1, 0), false, hl, opts);
+        assert_eq!(
+            CHAR_SPLICES.with(std::cell::Cell::get),
+            before,
+            "글자 단위 길을 타지 않는다"
+        );
+        assert_eq!(observable(&t2), observable(&t0));
+        assert!(t2.checkpoints.iter().all(|c| c.col == 0));
     }
 
     /// 조건이 다르면(강조기 · 옵션) 증분이 아니라 전체 스캔으로 — 결과는 역시 전체와 같다.
