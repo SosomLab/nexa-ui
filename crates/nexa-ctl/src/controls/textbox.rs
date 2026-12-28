@@ -5642,8 +5642,12 @@ impl TextBox {
                     if cl != li {
                         continue;
                     }
-                    let col = c.saturating_sub(*start_idx);
-                    let cx = dx + w.get(col).copied().unwrap_or(0);
+                    // 긴 줄은 보이는 구간의 좌표만 있다 — 캐럿이 구간 밖(앞 · 뒤)이면 화면 밖이므로 그리지 않는다(종전: 없는 좌표를
+                    //   0으로 읽어 줄 첫머리에 가짜 캐럿 · nexa-sql T-555).
+                    let Some(&px) = c.checked_sub(*start_idx).and_then(|col| w.get(col)) else {
+                        continue;
+                    };
+                    let cx = dx + px;
                     if cx >= vx0 && cx <= vx1 {
                         // 캐럿은 글자와 같은 `ty`(행 가운데)에서 — 행 위(`y`)에 두면 글자가 캐럿보다 (lh−th)/2 아래로 보인다
                         //   (nexa-sql 조건 바 10-07 "플레이스홀더가 캐럿보다 약간 아래").
@@ -8772,6 +8776,44 @@ mod long_line_tests {
             a.on_event(&InputEvent::Char { c: 'x', now_ms: 0 }, &mut inv);
             a.paint(&mut ProbeCtx, &theme);
         }
+    }
+
+    /// 캐럿이 보이는 구간 밖(긴 줄 끝)에 있고 사용자가 줄 앞으로 스크롤해 두었으면 캐럿을 그리지 않는다 — 종전엔 구간에 없는
+    /// 좌표를 0으로 읽어 **줄 첫머리에 가짜 캐럿**을 그렸다(줄 전체로 그리면 캐럿은 화면 밖이다 · nexa-sql T-555).
+    #[test]
+    fn caret_outside_the_long_window_is_not_drawn() {
+        use crate::controls::RecordCtx;
+        let theme = crate::theme::Theme::dark();
+        let mk = |window: bool| {
+            let mut t = TextBox::new("").with_multiline();
+            t.long_window = window;
+            let mut inv = Invalidations::default();
+            t.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+            t.set_focused(true);
+            t.set_text(&"ab 가나 cd,".repeat(LONG_LINE));
+            let end = t.text().chars().count();
+            t.edit.set_caret(end, false);
+            // 사용자가 줄 앞으로 되돌려 스크롤한 상태(캐럿을 따라가지 않는다).
+            t.ml_user_scrolled = true;
+            t.mhscroll.set(0);
+            t
+        };
+        let carets = |t: &TextBox| {
+            let mut rc = RecordCtx {
+                line_h: 16,
+                ..RecordCtx::default()
+            };
+            t.paint(&mut rc, &theme);
+            assert_eq!(t.mhscroll.get(), 0, "스크롤은 그대로");
+            rc.fills
+                .iter()
+                .filter(|(r, c)| *c == theme.text && r.w <= 2)
+                .map(|(r, _)| *r)
+                .collect::<Vec<Rect>>()
+        };
+        let (win, full) = (carets(&mk(true)), carets(&mk(false)));
+        assert!(full.is_empty(), "줄 전체로 그리면 캐럿은 화면 밖: {full:?}");
+        assert_eq!(win, full, "구간 그리기도 같아야 한다");
     }
 
     /// 띠 표(T-555 2단계): 한글이 섞인 줄(바이트 ≠ 글자) · 띠 경계에 걸친 구간 · 끝 구간의 좌표와 바이트 범위가 줄 전체로 잰 것과 같다.
