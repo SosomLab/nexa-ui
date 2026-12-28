@@ -638,8 +638,15 @@ impl DrawCtx for RasterCtx<'_, '_, '_> {
     /// `text_width(&text[..i])`와 **비트 동일**해야 캐럿·선택 좌표가 어긋나지 않는다
     /// (값 동일 = 기능 불변의 근거 · 종전 O(n²) 접두사 재측정을 O(n)으로).
     fn text_prefix_widths(&mut self, text: &str, out: &mut Vec<i32>) {
+        self.text_prefix_widths_from(text, 0, out);
+    }
+
+    /// 탭만 시작 자리(`start_rel`)를 본다 — 그 밖의 글자 폭은 자리와 무관하다. `start_rel` = 0이면 더하는 값 · 순서가 종전과 같다
+    /// (`0.0 + x` = `x`) → 접두사 폭 계약(비트 동일) 그대로.
+    fn text_prefix_widths_from(&mut self, text: &str, start_rel: i32, out: &mut Vec<i32>) {
         out.clear();
         out.push(0);
+        let start = start_rel as f32;
         let size = self.px_size();
         let own = size * self.mono_mult;
         let mut buf = [0u8; 4];
@@ -656,7 +663,7 @@ impl DrawCtx for RasterCtx<'_, '_, '_> {
             for c in text.chars() {
                 let adv = if c == '\t' {
                     self.font
-                        .measure_from_styled(c.encode_utf8(&mut buf), own, sum, bold)
+                        .measure_from_styled(c.encode_utf8(&mut buf), own, start + sum, bold)
                 } else if (c as u32) < 128 {
                     let slot = &mut ascii[c as usize];
                     if slot.is_nan() {
@@ -696,7 +703,7 @@ impl DrawCtx for RasterCtx<'_, '_, '_> {
                 run_sum = 0.0;
                 cur_fb = Some(fb);
             }
-            let at = completed + run_sum;
+            let at = start + (completed + run_sum);
             run_sum += if fb {
                 self.fonts.base.measure_from_styled(
                     c.encode_utf8(&mut buf),
@@ -1503,6 +1510,53 @@ mod clip_tests {
                     }
                 }
             }
+        }
+    }
+
+    /// 시작 자리를 준 접두 폭(nexa-sql T-588 ⓐ): 시작 0 = `text_prefix_widths`와 같은 값 · 글을 아무 글자 경계에서 잘라 뒤쪽을
+    /// "앞쪽 폭에서 시작"으로 재면 줄 전체로 잰 것과 1px 안에서 같다(탭이 줄 시작 기준 정지점에 선다 — 조각 시작을 원점으로 재면
+    /// 탭 폭만큼 틀린다). 시스템 글꼴이 없으면 건너뜀.
+    #[test]
+    fn prefix_widths_from_keep_tab_stops_of_the_line() {
+        let texts = [
+            "SELECT a,\tb FROM t WHERE x = 'aaa'\t-- 주석 가나다 aaa\tz",
+            "ab\tc\t\t가\td",
+            "\t\t",
+        ];
+        for loaded in [nexa_font::ui_font(None), nexa_font::mono_font(None)]
+            .into_iter()
+            .flatten()
+        {
+            let mut buf = vec![BG; 16];
+            let mut s = Surface::new(&mut buf, 4, 4);
+            let mut ctx = RasterCtx::new(&mut s, &loaded.font, 1.0);
+            let tabw = ctx.text_width("\t");
+            let mut stale = 0;
+            for text in texts {
+                let (mut w, mut from0, mut tail) = (Vec::new(), Vec::new(), Vec::new());
+                ctx.text_prefix_widths(text, &mut w);
+                ctx.text_prefix_widths_from(text, 0, &mut from0);
+                assert_eq!(w, from0, "{text:?}");
+                for (k, (b, _)) in text.char_indices().enumerate() {
+                    ctx.text_prefix_widths_from(&text[b..], w[k], &mut tail);
+                    for (i, v) in tail.iter().enumerate() {
+                        assert!(
+                            (w[k] + v - w[k + i]).abs() <= 1,
+                            "{text:?} k={k} i={i}: {} + {v} != {}",
+                            w[k],
+                            w[k + i]
+                        );
+                    }
+                    // 대조: 조각 시작을 원점으로 재면(종전) 어긋나는 자리가 실제로 있다.
+                    ctx.text_prefix_widths(&text[b..], &mut tail);
+                    stale += tail
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, v)| (w[k] + **v - w[k + i]).abs() > 1)
+                        .count();
+                }
+            }
+            assert!(tabw <= 2 || stale > 0, "대조군이 어긋나지 않는다");
         }
     }
 

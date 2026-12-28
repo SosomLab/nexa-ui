@@ -752,6 +752,8 @@ pub struct TextBox {
     row_hash_cache: std::cell::RefCell<RowHashSlot>,
     /// 캐시 재생성 횟수(테스트·진단 — 텍스트 변경 없이는 늘지 않아야 한다).
     minimap_builds: std::cell::Cell<u32>,
+    /// 미니맵 열쇠의 `tail`을 정하는 장부: (버퍼 세대, 본 변경 번호, 지금 번호) — 페인트가 변경 기록을 읽어 창 안 줄이 바뀌었으면 올린다.
+    minimap_tail: std::cell::Cell<(u64, u64, u64)>,
     /// 미니맵 띠 위치(마지막 페인트 실측 · 히트 테스트 근거 · 꺼져 있으면 빈 Rect).
     minimap_rect: std::cell::Cell<Rect>,
     /// 미니맵 배치(마지막 페인트 실측): (띠 자체 스크롤 px, 행 높이 px, 표시 행 총수, 본문 보이는 행 수).
@@ -1361,6 +1363,9 @@ struct MinimapKey {
     hash: u64,
     /// 창 첫 행의 구문 강조 상태(블록 주석 안이면 색이 달라진다).
     hl_state: u32,
+    /// 창 안의 줄이 편집될 때마다 오르는 번호(접지 않는 모드 + 구문 강조) — `hash`는 앞 `cols`글자만 보므로 그 **뒤**의 편집
+    /// (블록 주석을 열고 닫는 글 등)이 아래 행들의 색을 바꿔도 몰랐다(T-588 ⓔ).
+    tail: u64,
     has_hl: bool,
     /// 테마 색(본문·배경·구문 4종).
     colors: [u32; 6],
@@ -1394,7 +1399,8 @@ impl LongTab {
         if line.is_ascii() {
             for band in line.as_bytes().chunks(LONG_LINE) {
                 // ASCII라 어느 자리에서 잘라도 글자 경계다.
-                ctx.text_prefix_widths(std::str::from_utf8(band).unwrap_or(""), &mut tmp);
+                // 탭 원점 = 줄 시작: 띠가 시작하는 x를 넘겨 잰다(띠 시작을 원점으로 재면 둘째 띠부터 탭 폭이 그리기와 어긋난다 · T-588 ⓐ).
+                ctx.text_prefix_widths_from(std::str::from_utf8(band).unwrap_or(""), x, &mut tmp);
                 x += tmp.last().copied().unwrap_or(0);
                 anchors.push(x);
             }
@@ -1424,7 +1430,7 @@ impl LongTab {
                 Some((bi, _)) => (LONG_LINE, bi),
                 None => (rest.chars().count(), rest.len()),
             };
-            ctx.text_prefix_widths(&rest[..len], &mut tmp);
+            ctx.text_prefix_widths_from(&rest[..len], x, &mut tmp);
             x += tmp.last().copied().unwrap_or(0);
             anchors.push(x);
             b0 += len;
@@ -1474,7 +1480,7 @@ impl LongTab {
         for k in k0..=k1.max(k0) {
             let (b0, b1) = self.band_bytes(k, line.len());
             let band = &line[b0..b1];
-            ctx.text_prefix_widths(band, &mut tmp);
+            ctx.text_prefix_widths_from(band, self.anchors[k], &mut tmp);
             let base = k * LONG_LINE;
             // 이 띠에서 쓸 글자 범위(띠 기준) — 띠의 끝 경계는 다음 띠의 시작과 같은 x라 마지막 띠에서만 넣는다.
             let lo = c0.saturating_sub(base).min(tmp.len() - 1);
@@ -1527,7 +1533,7 @@ impl LongTab {
             .max(k0);
         let (b0, b1) = self.band_bytes(k1, line.len());
         let mut tmp = Vec::new();
-        ctx.text_prefix_widths(&line[b0..b1], &mut tmp);
+        ctx.text_prefix_widths_from(&line[b0..b1], self.anchors[k1], &mut tmp);
         let rel = hi - self.anchors[k1];
         let c1 =
             (k1 * LONG_LINE + tmp.partition_point(|&x| x <= rel).min(tmp.len() - 1)).min(self.n);
@@ -1696,6 +1702,7 @@ impl TextBox {
             line_hl_cache: std::cell::RefCell::new(LineHlCache::default()),
             row_hash_cache: std::cell::RefCell::new((u64::MAX, (false, 0), Rc::new(Vec::new()))),
             minimap_builds: std::cell::Cell::new(0),
+            minimap_tail: std::cell::Cell::new((u64::MAX, 0, 0)),
             minimap_rect: std::cell::Cell::new(Rect::default()),
             minimap_lay: std::cell::Cell::new((0, 1, 0, 1)),
             minimap_hover: crate::tokens::Fade::at(crate::tokens::FadeSpeed::Fast),
@@ -5340,8 +5347,14 @@ impl TextBox {
         // 가로 스크롤(08-17) — 캐럿 열이 보이도록 따라간다(긴 줄·드래그 자동 스크롤).
         let (caret_start, caret_str) = rows_src.get(caret_line.min(n_rows - 1));
         let caret_col = disp_caret.saturating_sub(caret_start);
-        // 폭 캐시 열쇠 = 글꼴(0의 폭) + 코드 표시 여부(바꾸면 같은 글의 폭이 달라진다).
-        let font_key = ctx.text_width("0") * 2 + i32::from(self.invisible_codes);
+        // 폭 캐시 열쇠 = 글꼴(0의 폭) + 코드 표시 여부 + **탭**(폭 = 원점의 탭 · 방식 = 한 글자 뒤의 탭: 정지점이면 탭 폭 그대로,
+        //   절대면 글자 폭만큼 더 길다) — 바꾸면 같은 글의 폭이 달라진다. 종전엔 탭 폭 · 방식이 열쇠에 없어 설정을 바꾼 뒤에도
+        //   묵은 줄 폭(가로 스크롤 끝)과 묵은 띠 표를 썼다(T-588 ⓑ).
+        let font_key = (ctx.text_width("0") * 2 + i32::from(self.invisible_codes))
+            .wrapping_mul(8191)
+            .wrapping_add(ctx.text_width("\t"))
+            .wrapping_mul(8191)
+            .wrapping_add(ctx.text_width("0\t"));
         // 긴 줄의 캐럿 x = 띠 표에서 그 띠만 잰다(줄 전체 좌표 배열을 만들지 않는다 · T-555 2단계).
         // ★ 조합 중(T-555 다): 조합 글이 낀 캐럿 줄은 띠 표를 **캐시 없이 한 번** 새로 재서(조합 글이 바뀌어도 묵은 표가 없다)
         //   캐럿 x와 아래 구간 그리기가 함께 쓴다 — 종전엔 줄 전체 좌표 배열(글자당 4바이트)을 페인트마다 두 번 만들었다.
@@ -6169,6 +6182,24 @@ impl TextBox {
                     .fold(0u64, |a, r| a.rotate_left(7) ^ row_hash(r.1));
                 u32::try_from(h & 0xFFFF_FFFF).unwrap_or(0)
             });
+            // 창 안의 줄이 바뀌었는가(변경 기록) — 앞 `cols`글자 밖의 편집도 아래 행의 색(블록 주석 이어짐)을 바꾼다. 창 위의 편집은
+            //   `hl_state`와 `hash`(줄이 밀림)가 잡는다. 접기 모드는 행 ≠ 줄이라 종전 그대로(행이 보기 폭에서 끊긴다).
+            let mm_tail = {
+                let (ep, seq, mut gen) = self.minimap_tail.get();
+                if self.highlighter.is_some() && rows_src.wrapped.is_none() {
+                    let (w0, w1) = (mm_start, mm_start + mm_rows);
+                    let hit = ep != tbuf.epoch()
+                        || tbuf.changes_since(seq).is_none_or(|mut it| {
+                            it.any(|ch| ch.first < w1 && ch.first + ch.inserted.max(1) > w0)
+                        });
+                    if hit {
+                        gen = gen.wrapping_add(1);
+                    }
+                }
+                self.minimap_tail
+                    .set((tbuf.epoch(), tbuf.change_seq(), gen));
+                gen
+            };
             let key = MinimapKey {
                 start: mm_start,
                 rows: mm_rows,
@@ -6179,6 +6210,7 @@ impl TextBox {
                 hash: Self::minimap_hash(window, cols, self.tab_size),
                 // 접기 모드: 띠 첫 행이 이어지는 조각이면 띠 밖에 있는 앞 조각들의 글도 색을 정한다 → 열쇠에 섞는다.
                 hl_state: mm_hl_state ^ mm_head,
+                tail: mm_tail,
                 has_hl: self.highlighter.is_some(),
                 colors,
             };
@@ -9683,6 +9715,213 @@ mod long_line_tests {
         t.set_text("x");
         assert!(t.long_w.borrow().is_empty());
     }
+
+    // ── T-588: 탭이 든 긴 줄 · 탭 설정 변경 ──────────────────────────────────────────────────────────
+    /// 탭 정지점이 있는 시험용 그리기 문맥 — 글자 7px · 탭 = 원점 기준 다음 `tabw` 배수(정지점 위면 한 칸 전체 · nexa-gfx 와 같은 규칙).
+    /// 측정(`text_width` · `text_prefix_widths`)의 원점 = 문자열 시작 · 그리기의 원점 = `set_tab_origin`(없으면 호출의 x).
+    #[derive(Default)]
+    struct TabCtx {
+        tabw: i32,
+        origin: Option<i32>,
+        last_origin: i32,
+        /// (x, y, 글자, 클립 안인가)
+        glyphs: Vec<(i32, i32, char, bool)>,
+    }
+
+    fn tab_px(text: &str, tabw: i32) -> Vec<i32> {
+        let mut v = vec![0];
+        let mut x = 0;
+        for c in text.chars() {
+            x = if c == '\t' {
+                x + (tabw - x % tabw)
+            } else {
+                x + 7
+            };
+            v.push(x);
+        }
+        v
+    }
+
+    impl DrawCtx for TabCtx {
+        fn fill_rect(&mut self, _r: Rect, _c: Color) {}
+        fn text_opaque(&mut self, x: i32, y: i32, clip: Rect, t: &str, f: Color, _b: Color) {
+            self.text(x, y, clip, t, f);
+        }
+        fn text(&mut self, x: i32, y: i32, clip: Rect, t: &str, _f: Color) {
+            let origin = self.origin.unwrap_or(x);
+            let mut pen = x;
+            for ch in t.chars() {
+                if ch == '\t' {
+                    let rel = pen - origin;
+                    pen = origin + rel + (self.tabw - rel.rem_euclid(self.tabw));
+                    continue;
+                }
+                let vis = pen + 7 > clip.x && pen < clip.x + clip.w && clip.h > 0;
+                self.glyphs.push((pen, y, ch, vis));
+                pen += 7;
+            }
+        }
+        fn text_width(&mut self, text: &str) -> i32 {
+            tab_px(text, self.tabw).last().copied().unwrap_or(0)
+        }
+        fn text_prefix_widths(&mut self, text: &str, out: &mut Vec<i32>) {
+            *out = tab_px(text, self.tabw);
+        }
+        fn text_prefix_widths_from(&mut self, text: &str, start_rel: i32, out: &mut Vec<i32>) {
+            out.clear();
+            let mut x = start_rel;
+            out.push(0);
+            for c in text.chars() {
+                x = if c == '\t' {
+                    x + (self.tabw - x % self.tabw)
+                } else {
+                    x + 7
+                };
+                out.push(x - start_rel);
+            }
+        }
+        fn set_tab_origin(&mut self, x: Option<i32>) {
+            self.origin = x;
+            if let Some(x) = x {
+                self.last_origin = x;
+            }
+        }
+    }
+
+    /// T-588 ⓐ: 탭이 든 긴 줄 — 띠 표의 좌표(캐럿 · 클릭)와 그려진 글자 자리가 "줄 시작을 탭 원점으로 잰 참값"과 같아야 한다.
+    #[test]
+    fn long_line_tabs_keep_line_start_origin_across_bands() {
+        let theme = Theme::dark();
+        let tabw = 28;
+        let mut bad = 0usize;
+        for (name, long) in [
+            ("min", format!("\t{}\tb", "a".repeat(LONG_LINE))),
+            ("band0", format!("\t{}\tb", "a".repeat(LONG_LINE - 200))),
+            ("mixed", "abcde\tfg hij\t".repeat(LONG_LINE * 3 / 13 + 3)),
+        ] {
+            let text = format!("short\n{long}\ntail");
+            let truth = tab_px(&long, tabw);
+            let n = long.chars().count();
+            for window in [true, false] {
+                let mut t = TextBox::new("").with_multiline();
+                t.long_window = window;
+                let mut inv = Invalidations::default();
+                t.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+                t.set_focused(true);
+                t.set_text(&text);
+                for want in [0, truth[LONG_LINE.min(n)] - 150, truth[n] - 300] {
+                    t.ml_user_scrolled = true;
+                    t.mhscroll.set(want.max(0));
+                    let mut cx = TabCtx {
+                        tabw,
+                        ..TabCtx::default()
+                    };
+                    t.paint(&mut cx, &theme);
+                    let hs = t.mhscroll.get();
+                    let dx = cx.last_origin;
+                    let lay = t.line_lay.borrow().clone();
+                    let off = lay[1].start_idx - lay[1].row_start;
+                    // 좌표: 띠 표의 xs 대 참값.
+                    let mut xs_bad = 0usize;
+                    let mut first_xs = None;
+                    for (i, &x) in lay[1].xs.iter().enumerate() {
+                        if off + i <= n && x - dx != truth[off + i] {
+                            xs_bad += 1;
+                            first_xs.get_or_insert((off + i, x - dx, truth[off + i]));
+                        }
+                    }
+                    // 글자: 화면에 보이는 긴 줄의 글자가 참 자리에 그려졌는가.
+                    let (y0, y1) = (lay[1].top, lay[2].top);
+                    let expect: std::collections::HashSet<(i32, char)> = long
+                        .chars()
+                        .enumerate()
+                        .filter(|(_, c)| *c != '\t')
+                        .map(|(i, c)| (dx + truth[i], c))
+                        .collect();
+                    let seen: Vec<(i32, char)> = cx
+                        .glyphs
+                        .iter()
+                        .filter(|g| g.3 && g.1 >= y0 && g.1 < y1)
+                        .map(|g| (g.0, g.2))
+                        .collect();
+                    let g_bad: Vec<&(i32, char)> =
+                        seen.iter().filter(|g| !expect.contains(g)).collect();
+                    eprintln!(
+                        "T588a name={name} n={n} window={window} hs={hs} dx={dx} off={off} xs={} xs_bad={xs_bad} first(col,table,truth)={first_xs:?} glyphs={} glyph_bad={} first_glyph_bad={:?} table_total={:?} truth_total={}",
+                        lay[1].xs.len(),
+                        seen.len(),
+                        g_bad.len(),
+                        g_bad.first(),
+                        lay[1].xs.last().map(|x| x - dx),
+                        truth[n],
+                    );
+                    bad += xs_bad + g_bad.len();
+                }
+            }
+        }
+        assert_eq!(bad, 0, "띠 표 좌표 · 글자 자리가 참값과 다르다(위 줄들)");
+    }
+
+    /// T-588 ⓑ: 탭 폭 설정이 바뀌면(편집 없음) 긴 줄의 띠 표를 다시 재야 한다 — 새로 만든 상자와 좌표 · 가로 스크롤 끝이 같다.
+    #[test]
+    fn tab_setting_change_drops_stale_widths() {
+        let theme = Theme::dark();
+        let long = "ab\tc\t".repeat(LONG_LINE / 5 + 3);
+        let text = format!("short\ta\n{long}\ntail");
+        let mk = || {
+            let mut t = TextBox::new("").with_multiline();
+            let mut inv = Invalidations::default();
+            t.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+            t.set_focused(true);
+            t.set_text(&text);
+            t.ml_user_scrolled = true;
+            t
+        };
+        let shot = |t: &TextBox, tabw: i32, hs: i32| {
+            t.mhscroll.set(hs);
+            let mut cx = TabCtx {
+                tabw,
+                ..TabCtx::default()
+            };
+            t.paint(&mut cx, &theme);
+            let lay = t.line_lay.borrow().clone();
+            eprintln!(
+                "T588b shot tabw={tabw} want_hs={hs} hs={} rows={} off={} xs={} x0={:?} x_end={:?} long_w={} content={:?}",
+                t.mhscroll.get(),
+                lay.len(),
+                lay[1].start_idx - lay[1].row_start,
+                lay[1].xs.len(),
+                lay[1].xs.first().map(|x| x - cx.last_origin),
+                lay[1].xs.last().map(|x| x - cx.last_origin),
+                t.long_w.borrow().len(),
+                t.ml_content.get(),
+            );
+            (lay[0].xs.clone(), lay[1].xs.clone(), t.mhscroll.get())
+        };
+        let mut a = mk();
+        let _ = shot(&a, 28, 0);
+        a.set_indent(8, false);
+        let (a0, a1, _) = shot(&a, 56, 0);
+        let (_, _, a_max) = shot(&a, 56, i32::MAX / 4);
+        let mut b = mk();
+        b.set_indent(8, false);
+        let (b0, b1, _) = shot(&b, 56, 0);
+        let (_, _, b_max) = shot(&b, 56, i32::MAX / 4);
+        let diff = a1.iter().zip(&b1).filter(|(x, y)| x != y).count();
+        let first = a1.iter().zip(&b1).enumerate().find(|(_, (x, y))| x != y);
+        eprintln!(
+            "T588b short_same={} long_xs={} / {} diff={diff} first(col,(stale,fresh))={first:?} stale_end={:?} fresh_end={:?} hscroll_max stale={a_max} fresh={b_max} cache_entries={}",
+            a0 == b0,
+            a1.len(),
+            b1.len(),
+            a1.last(),
+            b1.last(),
+            a.long_w.borrow().len(),
+        );
+        assert_eq!(a0, b0, "짧은 줄");
+        assert_eq!(a_max, b_max, "가로 스크롤 끝");
+        assert_eq!(a1, b1, "긴 줄 좌표");
+    }
 }
 
 #[cfg(test)]
@@ -10978,6 +11217,57 @@ short
         assert!(after.x > before.x && after.y == before.y);
         // 줄 끝(글자수 == 인덱스)도 배치 안(경계 배열).
         assert!(t.point_at(t.buf().len()).is_some());
+    }
+
+    /// T-588 ⓔ 진단(협업 세션 · 미커밋): 미니맵 창 안 행의 앞 `cols` 글자 **밖**에서 블록 주석이 닫히면(또는 열리면) 뒤 행의 색이
+    /// 바뀌므로 미니맵을 다시 그려야 한다 — 같은 글로 새로 만든 상자와 화소가 같다.
+    #[test]
+    fn minimap_follows_comment_change_beyond_cols() {
+        let (_, cols, _) = mm_pixels("x", true, 0);
+        let mut bad = 0usize;
+        for (name, fill) in [("short", 20usize), ("long", LONG_LINE)] {
+            let line = format!("{} {}/* open", "x".repeat(cols + 20), "y ".repeat(fill / 2));
+            let text = format!("select 1\n{line}\nselect a from t\nupdate t set b = 2\nx y z\n");
+            let mut t = TextBox::new("").with_multiline();
+            let mut inv = Invalidations::default();
+            t.set_bounds(Rect::new(0, 0, 400, 300), &mut inv);
+            t.set_minimap(true);
+            t.set_highlighter(Some(Rc::new(crate::highlight::SyntaxSpec::sql())));
+            t.set_text(&text);
+            t.set_focused(true);
+            t.ml_user_scrolled = true;
+            let theme = crate::theme::Theme::dark();
+            t.paint(&mut ProbeCtx, &theme);
+            let before = t.minimap_cache.borrow().as_ref().unwrap().img.rgba.clone();
+            let builds0 = t.minimap_builds();
+            // "/*" 사이에 공백 하나 = 주석이 열리지 않는다 → 뒤 세 줄이 주석색에서 보통 색으로.
+            let at = text.find("/*").unwrap() + 1;
+            t.edit.set_caret(at, false);
+            t.on_event(&InputEvent::Char { c: ' ', now_ms: 0 }, &mut inv);
+            t.ml_user_scrolled = true;
+            t.vscroll.set(0);
+            t.mhscroll.set(0);
+            t.paint(&mut ProbeCtx, &theme);
+            let after = t.minimap_cache.borrow().as_ref().unwrap().img.rgba.clone();
+            let builds1 = t.minimap_builds();
+            let (fresh, _, _) = mm_pixels(&t.text(), true, 0);
+            let px =
+                |a: &[u8], b: &[u8]| a.chunks(4).zip(b.chunks(4)).filter(|(x, y)| x != y).count();
+            eprintln!(
+                "T588e name={name} cols={cols} line_len={} comment_col={} builds {builds0}->{builds1} px(before,after)={} px(after,fresh)={} px(before,fresh)={} len after={} fresh={}",
+                line.len(),
+                line.find("/*").unwrap(),
+                px(&before, &after),
+                px(&after, &fresh),
+                px(&before, &fresh),
+                after.len(),
+                fresh.len(),
+            );
+            if after != fresh {
+                bad += 1;
+            }
+        }
+        assert_eq!(bad, 0, "편집 뒤 미니맵이 새로 그린 것과 다르다(위 줄들)");
     }
 }
 

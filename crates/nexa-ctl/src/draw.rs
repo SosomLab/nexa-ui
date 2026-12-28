@@ -120,6 +120,15 @@ pub trait DrawCtx {
         }
     }
 
+    /// [`text_prefix_widths`](Self::text_prefix_widths)와 같되 글이 **탭 원점(줄 시작)에서 `start_rel`px 떨어진 자리**에서 시작한다고
+    /// 보고 잰다 — 탭 정지점은 원점 기준이라 같은 글도 시작 자리에 따라 탭 폭이 다르다(편집기가 긴 줄을 띠로 나눠 잴 때 둘째 띠부터
+    /// 탭이 어긋나지 않게 · nexa-sql T-588 ⓐ). `out`은 글만의 누적 폭(시작 자리 제외 · `out[0]` = 0). `start_rel` = 0이면
+    /// `text_prefix_widths`와 값이 같다. 기본 = 시작 자리를 무시(탭 정지점이 없는 그리기 문맥).
+    fn text_prefix_widths_from(&mut self, text: &str, start_rel: i32, out: &mut Vec<i32>) {
+        let _ = start_rel;
+        self.text_prefix_widths(text, out);
+    }
+
     /// 현재 글꼴의 텍스트 상자 높이(px · 어센트+디센트) — 세로 중앙 정렬 실측용.
     /// 기본 = 16(레거시 근사) — 실제 렌더러는 폰트 메트릭으로 오버라이드.
     fn text_height(&mut self) -> i32 {
