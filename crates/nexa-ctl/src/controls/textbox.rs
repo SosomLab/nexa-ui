@@ -11505,7 +11505,7 @@ mod hangul_compose_tests {
                                     let w: i32 = s
                                         .chars()
                                         .take(i)
-                                        .map(|c| if c.is_ascii() { 7 } else { 14 })
+                                        .map(|_| 7) // RecordCtx 는 글자당 7(글 종류 무관)
                                         .sum();
                                     let gx = x + w;
                                     gx_all.push(gx);
