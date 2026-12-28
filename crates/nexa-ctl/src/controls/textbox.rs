@@ -691,6 +691,8 @@ pub struct TextBox {
     long_w: std::cell::RefCell<Vec<(LongKey, Rc<LongTab>)>>,
     /// 긴 줄을 보이는 구간만 그린다(늘 켬 · 시험이 끈 것과 대조한다).
     long_window: bool,
+    /// 미니맵이 긴 줄의 **앞머리만** 토큰화한다(늘 켬 · 시험이 끈 것과 화소를 대조한다).
+    mm_long_cut: bool,
     /// ★ 세로 이동의 **목표 x**(Sublime `xpos` · nexa-sql 사용자 09-19): ↑/↓를 연달아 누르는 동안 처음 출발한 시각 열을
     /// 기억해, 빈 줄·짧은 줄을 지나도 긴 줄에서 다시 그 열로 돌아온다. 다른 캐럿 이동·편집이면 비운다.
     goal_x: Option<i32>,
@@ -1380,6 +1382,7 @@ impl TextBox {
             lay_rev: std::cell::Cell::new(u64::MAX),
             long_w: std::cell::RefCell::new(Vec::new()),
             long_window: true,
+            mm_long_cut: true,
             goal_x: None,
             hangul: crate::hangul::Composer::new(),
             ime_late: None,
@@ -1652,6 +1655,20 @@ impl TextBox {
         h
     }
 
+    /// 긴 줄에서 미니맵이 토큰화할 **앞머리의 바이트 길이** — 앞 `cols`글자 뒤로 첫 공백류를 지나 다음 비공백 글자의 **앞**까지
+    /// (공백 | 비공백 경계 = 낱말 · 기호 한가운데가 아니다). 그런 자리가 없으면 줄 전체.
+    fn minimap_head(line: &str, cols: usize) -> usize {
+        let mut seen_ws = false;
+        for (bi, ch) in line.char_indices().skip(cols) {
+            if ch.is_whitespace() {
+                seen_ws = true;
+            } else if seen_ws {
+                return bi;
+            }
+        }
+        line.len()
+    }
+
     /// 미니맵 비트맵 래스터 — `lines[start..start+rows]`를 글자당 `cw`px × 행당 `row_h`px로. 공백은 투명.
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn minimap_raster(
@@ -1662,6 +1679,8 @@ impl TextBox {
         hl_state: u32,
         // 접기 모드: (전체 행 목록, `lines[0]`의 행 번호) — 조각이 아니라 논리 줄 전체를 토큰화한다.
         wrap_rows: Option<(&[(usize, &str)], usize)>,
+        // 접지 않는 모드: (행 번호, 그 행의 시작 상태) → 그 행의 끝 상태([`Self::hl_line_end`]) — 긴 줄을 앞머리만 토큰화할 때 쓴다.
+        end_state: &dyn Fn(usize, u32) -> u32,
     ) -> IconImage {
         let (w, h) = (key.w.max(1) as u32, key.h.max(1) as u32);
         let mut rgba = vec![0u8; (w * h * 4) as usize];
@@ -1711,7 +1730,25 @@ impl TextBox {
                     }
                     _ => {
                         spans.clear();
-                        hl.line_spans(line, &mut state, &mut spans);
+                        // ★ 긴 줄은 **앞머리만** 토큰화한다(nexa-sql T-555 · 종전 = 그리는 것은 `cols`글자인데 줄 전체(2 MB)를 낱말
+                        //   분류까지 돌렸다 = 한 타 77~140 ms). 자르는 자리 = 공백 뒤 첫 글자 앞이라 낱말 · 기호가 잘리지 않고(기호가
+                        //   공백을 품지 않는 강조기만 = `fragment_scan`), 걸치는 것은 문자열 · 주석뿐 = 앞머리 쪽 색은 같다. 다음
+                        //   행으로 넘길 상태는 줄 상태 캐시에서(뒤 행이 있을 때만). 앞머리만으로 줄 구분자처럼 보이면 종전 길.
+                        let head = (self.mm_long_cut
+                            && wrap_rows.is_none()
+                            && line.len() >= LONG_LINE
+                            && hl.fragment_scan())
+                        .then(|| Self::minimap_head(line, cols))
+                        .filter(|&n| n < line.len() && !hl.is_delimiter_line(&line[..n]));
+                        if let Some(n) = head {
+                            let mut head_state = state;
+                            hl.line_spans(&line[..n], &mut head_state, &mut spans);
+                            if ri + 1 < lines.len().min(key.rows) {
+                                state = end_state(key.start + ri, state);
+                            }
+                        } else {
+                            hl.line_spans(line, &mut state, &mut spans);
+                        }
                         kinds.clear();
                         for (n, k) in &spans {
                             kinds.extend(std::iter::repeat_n(*k, *n));
@@ -5824,7 +5861,13 @@ impl TextBox {
             {
                 let mut cache = self.minimap_cache.borrow_mut();
                 if cache.as_ref().is_none_or(|c| c.key != key) {
-                    let img = self.minimap_raster(window, &key, theme, mm_hl_state, mm_wrap);
+                    let end_state = |row: usize, st: u32| {
+                        self.highlighter
+                            .as_ref()
+                            .map_or(st, |h| self.hl_line_end(h, &rows_src, row, st))
+                    };
+                    let img =
+                        self.minimap_raster(window, &key, theme, mm_hl_state, mm_wrap, &end_state);
                     *cache = Some(MinimapCache { key, img });
                     self.minimap_builds
                         .set(self.minimap_builds.get().wrapping_add(1));
@@ -9605,6 +9648,128 @@ mod minimap_tests {
         // 긴 줄이 화면 위로 나가도 같은 색.
         assert_eq!(colors(1), on_screen);
         assert_eq!(colors(3)[2..], on_screen[2..]);
+    }
+
+    /// 미니맵 화소(RGBA)와 열 수 — `cut` = 긴 줄 앞머리 자르기 켬/끔.
+    fn mm_pixels(text: &str, cut: bool, top: usize) -> (Vec<u8>, usize, u64) {
+        let mut t = TextBox::new("").with_multiline();
+        let mut inv = Invalidations::default();
+        t.set_bounds(Rect::new(0, 0, 400, 300), &mut inv);
+        t.set_minimap(true);
+        t.set_highlighter(Some(Rc::new(crate::highlight::SyntaxSpec::sql())));
+        t.mm_long_cut = cut;
+        t.set_text(text);
+        t.vscroll.set(top);
+        t.ml_user_scrolled = true;
+        t.paint(&mut ProbeCtx, &crate::theme::Theme::dark());
+        let cache = t.minimap_cache.borrow();
+        let c = cache.as_ref().unwrap();
+        let cols = (c.key.w / c.key.cw.max(1)).max(1) as usize;
+        let scanned = t.line_hl_cache.borrow().scanned;
+        (c.img.rgba.clone(), cols, scanned)
+    }
+
+    /// ★ nexa-sql T-555: 미니맵은 긴 줄([`LONG_LINE`] 이상)의 **앞머리만** 토큰화한다 — 줄 전체를 토큰화한 것(`mm_long_cut` 끔)과
+    /// 화소가 같다. 자르는 자리를 걸치는 문자열(따옴표 종류) · 블록 주석 · 줄 주석 · 백슬래시 · 여러 글자 기호 · 한글 · 탭 ·
+    /// 블록 주석 상태로 시작하는 긴 줄 · 긴 줄을 가로지르는 블록 주석 · 줄 구분자처럼 보이는 앞머리를, 자르는 자리가 재료를 한
+    /// 글자씩 훑도록 앞 채움을 바꿔 가며 본다.
+    #[test]
+    fn minimap_long_line_head_matches_whole_line_pixels() {
+        let (_, cols, _) = mm_pixels("x", true, 0);
+        let filler = " ab 가나 cd, f(x) 'q r' 12".repeat(LONG_LINE / 20);
+        let pieces = [
+            "'str ing with spa ces' tail",
+            "\"dq str ing here\" tail",
+            "`bq name here` tail",
+            "/* block com ment */ select",
+            "-- line com ment words",
+            "a \\ b \\' c 'x \\ y' z",
+            "a -- b /* c */ d - - e / * f",
+            "x -- y",
+            "x /* y",
+            "select count (x) , :bind @v 1.5e10 from",
+            "'가 나 다' 라 /* 마 바 */ 사",
+            "a\tb\t'c\td' e",
+            "*/ select 'after close' from",
+            "still in */ update t set",
+        ];
+        let openers = ["", "select 1 /* open\n", "-- above\n"];
+        let tails = ["", "\nstill */ select 'x' from t\nupdate t set a = 1\n"];
+        let mut cut_applied = 0usize;
+        for (pi, piece) in pieces.iter().enumerate() {
+            for pad in 0..=cols + 6 {
+                // 자르는 자리(앞 `cols`글자 뒤)가 재료의 모든 글자를 지나게 앞을 채운다.
+                let lead = format!(
+                    "{}{}",
+                    "x".repeat(pad.saturating_sub(1)),
+                    " ".repeat(pad.min(1))
+                );
+                let long = format!("{lead}{piece}{filler}");
+                assert!(long.len() >= LONG_LINE);
+                // 자르는 자리 = 공백 | 비공백 경계(낱말 · 여러 글자 기호 한가운데가 아니다).
+                let n = TextBox::minimap_head(&long, cols);
+                if n < long.len() {
+                    cut_applied += 1;
+                    assert!(long[..n].ends_with(char::is_whitespace), "{pi}/{pad}");
+                    assert!(!long[n..].starts_with(char::is_whitespace), "{pi}/{pad}");
+                    assert!(long[..n].chars().count() > cols, "{pi}/{pad}");
+                }
+                let opener = openers[(pi + pad) % openers.len()];
+                let tail = tails[(pi / 2 + pad) % tails.len()];
+                let text = format!("{opener}{long}{tail}");
+                let top = (pad % 2) * 2; // 긴 줄이 화면 안 · 화면 위
+                assert_eq!(
+                    mm_pixels(&text, true, top).0,
+                    mm_pixels(&text, false, top).0,
+                    "piece {pi} pad {pad} opener {opener:?} tail {tail:?}"
+                );
+            }
+        }
+        assert!(cut_applied > pieces.len() * cols / 2, "{cut_applied}");
+        // 긴 줄을 가로지르는 블록 주석(여는 자리가 앞머리 밖) · 긴 줄 둘이 이어짐.
+        let across = format!(
+            "select 1{filler} /* far open\nin comment 'x'\n{filler} */ select 2 /* again\nstill\n*/ select 3\n"
+        );
+        for top in [0, 1, 2, 4] {
+            assert_eq!(
+                mm_pixels(&across, true, top).0,
+                mm_pixels(&across, false, top).0,
+                "{top}"
+            );
+        }
+        // 줄 구분자: 앞머리만 보면 `GO`인 긴 줄(뒤에 글이 있음 = 구분자 아님) · 통째로 구분자인 긴 줄(공백 꼬리).
+        for long in [
+            format!("GO{}x 'y'", " ".repeat(LONG_LINE)),
+            format!("GO{}", " ".repeat(LONG_LINE)),
+            format!("  /{}", " ".repeat(LONG_LINE)),
+            format!("go {filler}"),
+        ] {
+            let text = format!("select 1\n{long}\nselect 'x' from t\n");
+            assert_eq!(
+                mm_pixels(&text, true, 0).0,
+                mm_pixels(&text, false, 0).0,
+                "{:?}",
+                &long[..8]
+            );
+        }
+        // 공백이 없는 긴 줄 = 자를 자리가 없다 = 종전 길 그대로.
+        let blob = "x".repeat(LONG_LINE * 2);
+        assert_eq!(TextBox::minimap_head(&blob, cols), blob.len());
+        assert_eq!(mm_pixels(&blob, true, 0).0, mm_pixels(&blob, false, 0).0);
+    }
+
+    /// 짧은 줄 문서는 그대로다 — 화소 · 줄 상태 캐시를 훑은 횟수 모두 스위치와 무관.
+    #[test]
+    fn minimap_short_lines_are_untouched_by_the_long_line_head() {
+        let text: String = (1..=80)
+            .map(|i| format!("select col_{i} /* c{i} */ from t where x = '{i}' -- n\n"))
+            .collect();
+        for top in [0, 30] {
+            let (a, b) = (mm_pixels(&text, true, top), mm_pixels(&text, false, top));
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.2, b.2);
+            assert_eq!(a.2, top as u64, "화면 첫 줄까지만 훑는다");
+        }
     }
 
     fn editor(lines: usize) -> TextBox {
