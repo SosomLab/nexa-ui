@@ -433,6 +433,17 @@ fn long_line_bench() {
                 ..nexa_ctl::BracketOpts::default()
             });
         }
+        // `BENCH_LONG_TAIL=<n>` = 긴 줄 뒤에 짧은 줄 n개를 붙인다(긴 줄의 **끝 상태**가 필요한 문서 — 뒤 줄 색 · 미니맵 · T-555).
+        let tail: usize = std::env::var("BENCH_LONG_TAIL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let line = if tail == 0 {
+            line
+        } else {
+            println!("  tail: {tail} short lines after the long line");
+            format!("{line}{}", "\nselect a, 'b' from t; -- tail".repeat(tail))
+        };
         let t = Instant::now();
         tb.set_text(&line);
         let set_ms = ms(t, 1);
@@ -445,11 +456,7 @@ fn long_line_bench() {
         let t = Instant::now();
         paint(&tb, &mut buf);
         println!("  set_text {set_ms:.1} ms · first paint {:.1} ms", ms(t, 1));
-        for (label, pos) in [
-            ("front", 8usize),
-            ("middle", chars / 2),
-            ("end", usize::MAX),
-        ] {
+        for (label, pos) in [("front", 8usize), ("middle", chars / 2), ("end", chars)] {
             let pos = pos.min(tb.text().chars().count());
             tb.select_range(pos, pos, &mut inv);
             paint(&tb, &mut buf);

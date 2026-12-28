@@ -3512,7 +3512,8 @@ impl TextBox {
             let mut state = c.states.last().copied().unwrap_or(0);
             for li in c.states.len() - 1..need {
                 spans.clear();
-                h.line_spans(&rows.get(li).1, &mut state, &mut spans);
+                // 상태만 필요하다 = 낱말 분류 없는 구조 스캔(결과 상태는 `line_spans`와 같다 · 긴 줄에서 3~4배 싸다 · T-555).
+                h.structure_spans(&rows.get(li).1, &mut state, &mut spans);
                 c.states.push(state);
                 c.scanned += 1;
             }
@@ -4328,7 +4329,7 @@ impl TextBox {
             for l in c.states.len() - 1..need {
                 spans.clear();
                 let line = buf.slice_string(buf.line_start(l), buf.line_end(l));
-                h.line_spans(&line, &mut state, &mut spans);
+                h.structure_spans(&line, &mut state, &mut spans);
                 c.states.push(state);
                 c.scanned += 1;
             }
