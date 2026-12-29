@@ -35,6 +35,58 @@ pub struct WhitespaceStyle {
     pub alpha: f32,
 }
 
+/// 동일 출현 캐시의 열쇠: (본문 판 · 주 선택 시작 · 끝 · 첫 행 · 끝 행 · 가로 스크롤 · 본문 폭 · 접기).
+type OccKey = (u64, usize, usize, usize, usize, i32, i32, bool);
+
+/// 동일 출현 캐시 한 칸: 열쇠와 그때 찾은 출현(버퍼 좌표 · 시작 순).
+type OccCached = (OccKey, Rc<Vec<(usize, usize)>>);
+
+/// 한 번의 그리기에서 찾는 동일 출현 수의 상한(넘으면 거기서 멈춘다).
+const OCC_MAX_HITS: usize = 2000;
+
+/// 한 화면 행(`row` = 그 행의 글 · 버퍼 자리 `ls` 부터)에 **걸친** 바늘 출현을 `out` 에 덧붙인다(버퍼 좌표 · 겹치지 않게 앞에서부터).
+/// 행 안에서 시작하는 출현 + 앞 행에서 시작해 이 행으로 넘어온 출현 하나(여러 줄 바늘 = 바늘 안 줄바꿈 자리로만 후보를 잡는다 ·
+/// 접힌 행의 이어진 조각(`mid_row`)은 앞 `n-1` 글자 전부가 후보). 본문을 글로 만들지 않는다(`TextBuf::starts_with_at`).
+fn occ_scan_row(
+    buf: &crate::edit::TextBuf,
+    nd: &[char],
+    nl: &[usize],
+    row: impl Iterator<Item = char>,
+    ls: usize,
+    mid_row: bool,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let n = nd.len();
+    let mut skip_to = 0usize;
+    if ls > 0 && n > 1 {
+        let pre = if buf.starts_with_at(ls - 1, &['\n']) {
+            // 줄 첫머리: 넘어온 출현은 바늘의 줄바꿈이 `ls - 1` 에 놓인다.
+            nl.iter()
+                .rev()
+                .filter(|&&k| k + 1 < n && k < ls)
+                .map(|&k| ls - 1 - k)
+                .find(|&i| buf.starts_with_at(i, nd))
+        } else if mid_row {
+            (ls.saturating_sub(n - 1)..ls).find(|&i| buf.starts_with_at(i, nd))
+        } else {
+            None
+        };
+        if let Some(i) = pre {
+            out.push((i, i + n));
+            skip_to = i + n - ls;
+        }
+    }
+    for (k, ch) in row.enumerate() {
+        if out.len() >= OCC_MAX_HITS {
+            break;
+        }
+        if k >= skip_to && ch == nd[0] && buf.starts_with_at(ls + k, nd) {
+            out.push((ls + k, ls + k + n));
+            skip_to = k + n;
+        }
+    }
+}
+
 /// 동일 출현 외곽선 스타일(nexa-sql `editor.occurrence_*` · 사용자 09-17 "1px 선 · 글에 안 겹치게 1px 여백 · 색+투명도").
 /// 상자 = 글자 상자 좌우 2px 확장(1px 여백 + 1px 선) · 세로 = 행 전체 + 1(위/아래 행의 상자가 **선을 공유**해
 /// 떨어지거나 2px가 되지 않는다 · Sublime). 선 색은 배경에 알파를 미리 섞어 불투명으로 그린다(겹친 선이 진해지지 않게).
@@ -719,6 +771,13 @@ pub struct TextBox {
     /// ★ 선택한 글과 같은 다른 출현을 외곽선으로(Sublime · nexa-sql 09-16) — 선택된 출현은 채움 그대로.
     occurrence_hl: bool,
     occ_style: OccurrenceStyle,
+    /// 동일 출현 바늘의 상한(글자 수)과 여러 줄 선택 허용([`Self::set_occurrence_limits`] · 기본 200 · 한 줄만).
+    occ_max: usize,
+    occ_multiline: bool,
+    /// 동일 출현 캐시 — 열쇠(본문 판 · 주 선택 · 보이는 행 범위 · 가로 스크롤 · 폭 · 접기)가 같으면 다시 찾지 않는다.
+    occ_cache: std::cell::RefCell<Option<OccCached>>,
+    /// 동일 출현을 실제로 찾은 그리기 수(캐시가 먹으면 그대로 · 시험 · 진단).
+    occ_scans: std::cell::Cell<u64>,
     auto_indent: AutoIndent,
     indent_rules: IndentRules,
     /// 자동 들여쓰기만 넣어 둔 줄의 시작 인덱스(이탈 시 비움 · 사용자가 글자를 치면 해제).
@@ -1730,6 +1789,10 @@ impl TextBox {
             ruler_alpha: 0.25,
             occurrence_hl: true,
             occ_style: OccurrenceStyle::default(),
+            occ_max: 200,
+            occ_multiline: false,
+            occ_cache: std::cell::RefCell::new(None),
+            occ_scans: std::cell::Cell::new(0),
             auto_indent: AutoIndent::default(),
             indent_rules: IndentRules::sql(),
             auto_ws_line: None,
@@ -2161,6 +2224,12 @@ impl TextBox {
     /// 선택한 글과 같은 다른 출현 외곽선 켬/끔.
     pub fn set_occurrence_highlight(&mut self, on: bool) {
         self.occurrence_hl = on;
+    }
+
+    /// 동일 출현 바늘의 한도 — 주 선택이 `max_chars` 글자 이하일 때만 · `multiline` 이면 여러 줄 선택도(기본 = 200 · 한 줄만).
+    pub fn set_occurrence_limits(&mut self, max_chars: usize, multiline: bool) {
+        self.occ_max = max_chars.max(1);
+        self.occ_multiline = multiline;
     }
 
     /// 동일 출현 외곽선 스타일(모양·선·배경).
@@ -5513,19 +5582,27 @@ impl TextBox {
         let decos = self.decos.borrow();
         let needle: Option<Vec<char>> = if self.occurrence_hl && preedit_n == 0 {
             self.edit.selection().and_then(|(a, e)| {
-                if e - a > 200 {
+                if e - a > self.occ_max {
                     return None;
                 }
                 let n: Vec<char> = tbuf.slice_vec(a, e);
-                (n.len() <= 200
+                (n.len() <= self.occ_max
                     && !n.is_empty()
-                    && !n.contains(&'\n')
+                    && (self.occ_multiline || !n.contains(&'\n'))
                     && n.iter().any(|c| !c.is_whitespace()))
                 .then_some(n)
             })
         } else {
             None
         };
+        // 바늘 안 줄바꿈 자리(앞 행에서 넘어온 출현의 후보 · [`occ_scan_row`]).
+        let needle_nl: Vec<usize> = needle.as_ref().map_or_else(Vec::new, |n| {
+            n.iter()
+                .enumerate()
+                .filter(|(_, c)| **c == '\n')
+                .map(|(i, _)| i)
+                .collect()
+        });
         let carets: Vec<usize> = if preedit_n == 0 {
             self.edit.carets()
         } else {
@@ -5680,6 +5757,31 @@ impl TextBox {
             (y1 > y0).then(|| Rect::new(r.x, y0, r.w, y1 - y0))
         };
         let extra_row = usize::from(rem > 0);
+        // ★ 동일 출현 캐시: 열쇠가 같으면(본문 · 선택 · 보이는 행 · 가로 자리가 그대로) 지난 그리기의 목록을 쓴다.
+        let occ_key: Option<OccKey> = needle.as_ref().and_then(|_| {
+            let (a, e) = self.edit.selection()?;
+            Some((
+                self.edit.rev(),
+                a,
+                e,
+                top,
+                n_rows.min(top + rows + extra_row),
+                hs,
+                avail,
+                self.wrap,
+            ))
+        });
+        let occ_hit: Option<Rc<Vec<(usize, usize)>>> = occ_key.and_then(|k| {
+            self.occ_cache
+                .borrow()
+                .as_ref()
+                .filter(|(kk, _)| *kk == k)
+                .map(|(_, v)| v.clone())
+        });
+        let mut occ_found: Vec<(usize, usize)> = Vec::new();
+        if occ_key.is_some() && occ_hit.is_none() {
+            self.occ_scans.set(self.occ_scans.get() + 1);
+        }
         for (vi, li) in (top..n_rows.min(top + rows + extra_row)).enumerate() {
             let (start_idx, line_cow) = rows_src.get(li);
             let (start_idx, line_str): (&usize, &str) = (&start_idx, &line_cow);
@@ -5933,32 +6035,56 @@ impl TextBox {
                     }
                 }
             }
-            // 동일 출현 외곽선(선택에 든 출현은 채움이 이미 그려졌으니 건너뜀).
+            // 동일 출현 외곽선(선택에 든 출현은 채움이 이미 그려졌으니 건너뜀) — 이 행에 **걸친** 출현을 행 범위로 잘라 그린다
+            //   (여러 줄 바늘 · 접힌 자리에 걸친 출현 포함 · 줄바꿈 자리는 상자에 넣지 않는다 · 블록 안의 빈 줄 = 한 칸 폭).
             if let Some(nd) = &needle {
-                let lchars: Vec<char> = line_str.chars().collect();
-                let n = nd.len();
-                let ls = *start_idx;
-                let mut i = 0usize;
-                while i + n <= lchars.len() {
-                    if lchars[i..i + n] == nd[..] {
-                        let (a0, a1) = (ls + i, ls + i + n);
-                        let in_sel = sels.iter().any(|(a, e)| *a < a1 && a0 < *e);
-                        if !in_sel {
-                            let x0 = dx + w.get(i).copied().unwrap_or(0);
-                            let x1 = dx + w.get(i + n).copied().unwrap_or(0);
-                            if x1 > x0 && x1 > vx0 && x0 < vx1 && y >= vy0 && y + lh <= vy1 {
-                                // 상자 = 그 글자들의 **전진 폭 칸 그대로**(`text_prefix_widths` = 같은 글꼴·크기의 실측 · 고정폭·가변폭 공통) ·
-                                //   좌우로 넓히지 않는다(종전 ±2px가 이웃 글자 칸을 침범 · nexa-sql 사용자 09-28) · 세로 = 행 + 1 →
-                                //   인접 행 상자와 선 공유.
-                                let bx0 = x0.max(vx0);
-                                let bx1 = x1.min(vx1);
-                                let r = Rect::new(bx0, y, (bx1 - bx0).max(1), lh + 1);
-                                self.paint_occurrence_box(ctx, theme, r);
-                            }
-                        }
-                        i += n;
+                let (ls, le) = (*start_idx, *start_idx + line_len);
+                let row_occ: Vec<(usize, usize)> = match &occ_hit {
+                    Some(v) => v
+                        .iter()
+                        .copied()
+                        .filter(|&(a0, a1)| a0 <= le && a1 > ls)
+                        .collect(),
+                    None => {
+                        let from = occ_found.len();
+                        // 긴 줄의 가로 창은 창 안에서 시작하는 출현만(종전과 같다).
+                        let mid = self.wrap && ls == row_start;
+                        occ_scan_row(
+                            tbuf,
+                            nd,
+                            &needle_nl,
+                            line_str.chars(),
+                            ls,
+                            mid,
+                            &mut occ_found,
+                        );
+                        occ_found[from..].to_vec()
+                    }
+                };
+                for (a0, a1) in row_occ {
+                    if sels.iter().any(|(a, e)| *a < a1 && a0 < *e) {
+                        continue;
+                    }
+                    let (s0, s1) = (a0.max(ls) - ls, a1.min(le).saturating_sub(ls));
+                    let (x0, x1) = if s1 > s0 {
+                        (
+                            dx + w.get(s0).copied().unwrap_or(0),
+                            dx + w.get(s1).copied().unwrap_or(0),
+                        )
+                    } else if line_len == 0 && a0 < ls && a1 > ls {
+                        // 블록 안의 빈 줄: 한 칸 폭으로 잇는다(선택 그리기의 줄바꿈 한 칸과 같은 폭).
+                        (dx, dx + ctx.text_width(" "))
                     } else {
-                        i += 1;
+                        continue;
+                    };
+                    if x1 > x0 && x1 > vx0 && x0 < vx1 && y >= vy0 && y + lh <= vy1 {
+                        // 상자 = 그 글자들의 **전진 폭 칸 그대로**(`text_prefix_widths` = 같은 글꼴·크기의 실측) · 좌우로 넓히지
+                        //   않는다(종전 ±2px가 이웃 글자 칸을 침범 · nexa-sql 사용자 09-28) · 세로 = 행 전체 + 1 = 인접 행
+                        //   상자와 선 공유.
+                        let bx0 = x0.max(vx0);
+                        let bx1 = x1.min(vx1);
+                        let r = Rect::new(bx0, y, (bx1 - bx0).max(1), lh + 1);
+                        self.paint_occurrence_box(ctx, theme, r);
                     }
                 }
             }
@@ -6245,6 +6371,12 @@ impl TextBox {
                 row_start,
                 xs: w.iter().map(|px| dx + px).collect(),
             });
+        }
+        // 이번에 찾았으면 다음 그리기를 위해 둔다(겹쳐 찾은 것은 하나로).
+        if let (Some(k), None) = (occ_key, &occ_hit) {
+            occ_found.sort_unstable();
+            occ_found.dedup();
+            *self.occ_cache.borrow_mut() = Some((k, Rc::new(occ_found)));
         }
         drop(lay);
         self.lay_rev.set(self.edit.rev());
@@ -6565,17 +6697,26 @@ impl TextBox {
                     }
                 }
                 if let Some(nd) = &needle {
-                    let n = nd.len();
-                    let mut i = 0usize;
-                    while i + n <= lchars.len() {
-                        if lchars[i..i + n] == nd[..] {
-                            let (a0, a1) = (ls + i, ls + i + n);
-                            if !sels.iter().any(|(a, e)| *a < a1 && a0 < *e) {
-                                dot(ctx, colv[i], colv[i + n], occ_color, 0.45);
-                            }
-                            i += n;
-                        } else {
-                            i += 1;
+                    // 본문과 같은 판정(걸친 출현을 이 행 범위로 자른다 · 접힌 조각의 앞 후보는 보지 않는다 = 행 수가 많다).
+                    let mut hits: Vec<(usize, usize)> = Vec::new();
+                    occ_scan_row(
+                        tbuf,
+                        nd,
+                        &needle_nl,
+                        lchars.iter().copied(),
+                        ls,
+                        false,
+                        &mut hits,
+                    );
+                    for (a0, a1) in hits {
+                        if sels.iter().any(|(a, e)| *a < a1 && a0 < *e) {
+                            continue;
+                        }
+                        let (s0, s1) = (a0.max(ls), a1.min(le));
+                        if s1 > s0 {
+                            dot(ctx, colv[s0 - ls], colv[s1 - ls], occ_color, 0.45);
+                        } else if line_len == 0 && a0 < ls && a1 > ls {
+                            dot(ctx, colv[0], colv[0] + 1, occ_color, 0.45);
                         }
                     }
                 }
@@ -10284,6 +10425,121 @@ mod minimap_tests {
         t.set_git_baseline(None);
         assert!(t.git_marks().is_empty());
         paint(&t);
+    }
+
+    /// 동일 출현 상자(시험): 둥근 꼴로 그리게 해 기록의 `strokes` 로 센다(강조를 끈 그림과의 차 · 위에서 아래 순).
+    fn occ_boxes(t: &mut TextBox) -> Vec<Rect> {
+        let theme = crate::theme::Theme::dark();
+        t.set_occurrence_style(OccurrenceStyle {
+            round: true,
+            ..OccurrenceStyle::default()
+        });
+        let strokes = |t: &TextBox| -> Vec<Rect> {
+            let mut rec = crate::RecordCtx::default();
+            t.paint(&mut rec, &theme);
+            rec.strokes.iter().map(|(r, _, _)| *r).collect()
+        };
+        t.set_occurrence_highlight(false);
+        let base = strokes(t);
+        t.set_occurrence_highlight(true);
+        let mut v: Vec<Rect> = strokes(t)
+            .into_iter()
+            .filter(|r| !base.contains(r))
+            .collect();
+        v.sort_by_key(|r| (r.y, r.x));
+        v
+    }
+
+    fn occ_box(text: &str, sel: (usize, usize), max: usize, multi: bool) -> (TextBox, Vec<Rect>) {
+        let mut t = TextBox::new("").with_multiline();
+        let mut inv = Invalidations::default();
+        t.set_bounds(Rect::new(0, 0, 600, 600), &mut inv);
+        t.set_text(text);
+        t.set_occurrence_limits(max, multi);
+        t.select_range(sel.0, sel.1, &mut inv);
+        let v = occ_boxes(&mut t);
+        (t, v)
+    }
+
+    /// ★ 동일 출현 — 여러 줄 선택(nexa-sql 사용자 12-29): 두 줄 블록이 두 번 있는 문서에서 첫 블록을 고르면 둘째 블록의 두 행에
+    /// 상자가 그려진다 · 한 줄 선택은 종전과 같다 · 한도와 `multiline` 끔 · 빈 줄 낀 블록 · 긴 줄 · 캐시.
+    #[test]
+    fn occurrence_boxes_cover_multiline_selection() {
+        let two = "ab cd\nef gh\nxx\nab cd\nef gh\nyy\n";
+        // 한 줄(회귀): 다른 출현 하나에 상자 하나.
+        let (_, one) = occ_box(two, (0, 2), 200, false);
+        assert_eq!(one.len(), 1, "{one:?}");
+        let (_, one_m) = occ_box(two, (0, 2), 200, true);
+        assert_eq!(one_m, one, "한 줄 선택은 여러 줄 허용과 무관하게 같은 상자");
+        // 두 줄 블록.
+        let (_, off) = occ_box(two, (0, 11), 200, false);
+        assert!(off.is_empty(), "여러 줄을 끄면 표시 없음: {off:?}");
+        let (_, b) = occ_box(two, (0, 11), 200, true);
+        assert_eq!(b.len(), 2, "둘째 블록의 두 행: {b:?}");
+        assert!(b[0].y > one[0].y - 1 && b[1].y > b[0].y && b[0].x == b[1].x);
+        assert_eq!(
+            b[0].y, one[0].y,
+            "첫 상자 = 넷째 줄(한 줄 선택의 상자와 같은 행)"
+        );
+        // 한도: 같으면 표시 · 하나 넘으면 없음.
+        assert_eq!(occ_box(two, (0, 11), 11, true).1.len(), 2);
+        assert!(occ_box(two, (0, 11), 10, true).1.is_empty());
+        assert_eq!(occ_box(two, (0, 5), 5, false).1.len(), 1);
+        assert!(occ_box(two, (0, 5), 4, false).1.is_empty());
+        // 여덟 줄 블록.
+        let blk = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8";
+        let eight = format!("{blk}\n--\n{blk}\n");
+        let n = blk.chars().count();
+        assert_eq!(occ_box(&eight, (0, n), 500, true).1.len(), 8);
+        // 빈 줄 낀 블록: 빈 줄도 한 칸 폭 상자로 잇는다.
+        let (_, e) = occ_box("a\n\nb\nzz\na\n\nb\n", (0, 4), 200, true);
+        assert_eq!(e.len(), 3, "{e:?}");
+        assert!(e[1].w > 0 && e[1].y > e[0].y && e[2].y > e[1].y);
+        // 긴 줄(4096자 이상) 안의 출현.
+        let long = format!("needle\nneedle{}\n", "y".repeat(5000));
+        assert_eq!(occ_box(&long, (0, 6), 200, false).1.len(), 1);
+    }
+
+    /// 동일 출현 — 블록이 화면 위에서 시작해 걸친 경우(보이는 행만 그린다) · 접기 모드에서 접힌 자리에 걸친 출현 · 캐시.
+    #[test]
+    fn occurrence_boxes_partial_block_wrap_and_cache() {
+        let filler: String = (0..80).map(|i| format!("f{i}\n")).collect();
+        let text = format!("ab cd\nef gh\nm1\nm2\nm3\nab cd\nef gh\n{filler}");
+        let mut t = TextBox::new("").with_multiline();
+        let mut inv = Invalidations::default();
+        t.set_bounds(Rect::new(0, 0, 600, 200), &mut inv);
+        t.set_text(&text);
+        t.set_occurrence_limits(500, true);
+        t.select_range(0, 11, &mut inv);
+        t.ml_user_scrolled = true;
+        t.vscroll.set(6);
+        let part = occ_boxes(&mut t);
+        assert_eq!(part.len(), 1, "둘째 블록의 둘째 줄만 보인다: {part:?}");
+        // 캐시: 같은 화면을 다시 그리면 다시 찾지 않는다 · 선택이 바뀌면 다시 찾는다.
+        let theme = crate::theme::Theme::dark();
+        let paint = |t: &TextBox| {
+            let mut rec = crate::RecordCtx::default();
+            t.paint(&mut rec, &theme);
+        };
+        paint(&t);
+        let s0 = t.occ_scans.get();
+        paint(&t);
+        paint(&t);
+        assert_eq!(t.occ_scans.get(), s0, "같은 열쇠 = 검색 0회");
+        t.select_range(0, 5, &mut inv);
+        t.ml_user_scrolled = true;
+        paint(&t);
+        assert_eq!(t.occ_scans.get(), s0 + 1);
+        // 접기: 한 줄 선택이 접힌 자리에 걸친 다른 출현 = 걸친 행마다 상자.
+        let line = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj";
+        let mut w = TextBox::new("").with_multiline();
+        w.set_bounds(Rect::new(0, 0, 160, 400), &mut inv);
+        w.set_wrap(true);
+        w.set_text(&format!("{line}\nq\n{line}\n"));
+        w.set_occurrence_limits(500, false);
+        w.select_range(0, line.chars().count(), &mut inv);
+        let wb = occ_boxes(&mut w);
+        assert!(wb.len() >= 2, "접힌 행마다 상자: {wb:?}");
     }
 
     /// ★ 접기 캐시(nexa-sql 사용자 11-21): 본문이 그대로면 다시 접지 않고 · 한 줄을 고치면 그 줄만 다시 접으며 ·
