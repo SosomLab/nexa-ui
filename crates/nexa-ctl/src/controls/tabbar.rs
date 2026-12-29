@@ -89,6 +89,8 @@ enum Zone {
     Left,
     /// ▶ 스크롤(단일행 넘침).
     Right,
+    /// ▾ 탭 목록(단일행 넘침 · [`TabBar::set_list_button`]을 켠 호스트만).
+    List,
 }
 
 /// 페인트가 채우고 히트 테스트가 읽는 배치 캐시(창 클라이언트 좌표 · 스크롤 반영).
@@ -102,6 +104,8 @@ struct Layout {
     content_w: i32,
     left_btn: Rect,
     right_btn: Rect,
+    /// ▾ 탭 목록 버튼(단일행 넘침 + 켬일 때만 · 늘 오른쪽 끝).
+    list_btn: Rect,
 }
 
 /// 기본 한 줄 높이(논리 px).
@@ -153,6 +157,10 @@ pub struct TabBar {
     multiline: bool,
     /// 단일행 넘침일 때 ◀ ▶ 버튼 자리(129차).
     scroll_buttons: ScrollButtons,
+    /// 단일행 넘침일 때 ▾ 탭 목록 버튼을 둘지(기본 끔 = 종전 배치 그대로).
+    list_button: bool,
+    /// ▾ 를 눌렀다 뗌(1회성 · 호스트가 [`TabBar::take_list_request`]로 수거해 목록 메뉴를 연다).
+    list_req: bool,
     show_new: bool,
     /// 마지막 탭도 닫을 수 있는가(기본 false — dir2 규약).
     close_last: bool,
@@ -211,6 +219,8 @@ impl TabBar {
             active: 0,
             multiline: false,
             scroll_buttons: ScrollButtons::End,
+            list_button: false,
+            list_req: false,
             show_new: true,
             close_last: false,
             row_h: DEFAULT_ROW_H,
@@ -448,6 +458,28 @@ impl TabBar {
         self.scroll_buttons
     }
 
+    /// ★ 단일행 넘침일 때 오른쪽 끝에 ▾ **탭 목록** 버튼을 둔다(기본 끔 = 종전 배치 · nexa-sql T-96). 탭이 다 들어가면(또는 다중행이면)
+    /// 버튼은 없다. 누르면 [`TabBar::take_list_request`]가 버튼 사각형을 한 번 준다 — 목록 메뉴는 호스트가 띄운다
+    /// ([`TabAction`]을 늘리지 않는다 = 다른 호스트의 `match`를 건드리지 않게).
+    pub fn set_list_button(&mut self, on: bool) {
+        if self.list_button != on {
+            self.list_button = on;
+            self.ensure_active.set(true);
+        }
+    }
+
+    /// ▾ 가 눌렸으면 그 버튼 사각형(1회성 · 호스트가 그 아래에 탭 목록 메뉴를 연다).
+    pub fn take_list_request(&mut self) -> Option<Rect> {
+        std::mem::take(&mut self.list_req).then(|| self.layout.borrow().list_btn)
+    }
+
+    /// 지금 ▾ 버튼 자리(없으면 None — 넘치지 않음 · 다중행 · 끔). 마지막 페인트 기준.
+    #[must_use]
+    pub fn list_button_rect(&self) -> Option<Rect> {
+        let r = self.layout.borrow().list_btn;
+        (!r.is_empty()).then_some(r)
+    }
+
     /// 다중행 모드(true = 폭 초과 시 줄바꿈 · false = 단일행 + ◀▶ 스크롤).
     /// 호스트가 [`TabBar::preferred_height`]로 재레이아웃(`set_bounds`)한다.
     pub fn set_multiline(&mut self, on: bool) {
@@ -674,6 +706,9 @@ impl TabBar {
         }
         if lay.right_btn.contains(p) {
             return Some(Zone::Right);
+        }
+        if lay.list_btn.contains(p) {
+            return Some(Zone::List);
         }
         if !lay.strip.contains(p) {
             return None;
@@ -942,7 +977,14 @@ impl TabBar {
             lay.content_w = content;
             let mut strip = Rect::new(b.x, b.y, b.w, lh);
             if content > b.w {
-                let bw = lh.min(b.w / 2);
+                // ▾ 탭 목록(켬일 때만): 늘 오른쪽 끝 한 칸 — 나머지 폭을 종전 규칙(◀ ▶ 자리)대로 나눈다.
+                let bw = lh.min(b.w / if self.list_button { 3 } else { 2 });
+                let b = if self.list_button {
+                    lay.list_btn = Rect::new(b.right() - bw, b.y, bw, lh);
+                    Rect::new(b.x, b.y, b.w - bw, b.h)
+                } else {
+                    b
+                };
                 strip.w = (b.w - bw * 2).max(0);
                 // ◀ ▶ 자리(129차): 오른쪽 끝(기본) · 왼쪽 끝 · 양 끝(◀ 왼쪽 · ▶ 오른쪽).
                 match self.scroll_buttons {
@@ -1075,7 +1117,7 @@ impl Widget for TabBar {
                     self.pressed = Some(z);
                     inv.push(self.base.bounds);
                 }
-                Some(z @ (Zone::Plus | Zone::Left | Zone::Right)) => {
+                Some(z @ (Zone::Plus | Zone::Left | Zone::Right | Zone::List)) => {
                     self.pressed = Some(z);
                     if matches!(z, Zone::Left | Zone::Right) {
                         self.scroll_step(z, inv);
@@ -1106,6 +1148,7 @@ impl Widget for TabBar {
                             self.pending = Some(TabAction::Badge(i));
                         }
                         (Zone::Plus, Some(Zone::Plus)) => self.pending = Some(TabAction::New),
+                        (Zone::List, Some(Zone::List)) => self.list_req = true,
                         _ => {}
                     }
                     inv.push(self.base.bounds);
@@ -1335,6 +1378,33 @@ impl Widget for TabBar {
                     draw_chevron_right(ctx, r, c);
                 }
             }
+        }
+
+        // ▾ 탭 목록(단일행 넘침 + 켬) — ◀ ▶ 와 같은 바탕 · 상태 레이어 · 아래 화살표.
+        if !lay.list_btn.is_empty() {
+            let r = lay.list_btn;
+            ctx.fill_rect(r, theme.chrome_bg);
+            if self.scroll_buttons != ScrollButtons::End {
+                ctx.fill_rect(Rect::new(r.x, r.y, 1, r.h), theme.border);
+            }
+            let st = State::of(
+                false,
+                self.hover == Some(Zone::List),
+                self.pressed == Some(Zone::List),
+                true,
+            );
+            ctx.state_layer(r, theme.text, st);
+            let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+            let half = (r.h / 5).max(2);
+            ctx.polyline(
+                &[
+                    (cx - half, cy - half / 2),
+                    (cx, cy + half / 2),
+                    (cx + half, cy - half / 2),
+                ],
+                theme.text,
+                (r.w as f32 / 10.0).max(1.5),
+            );
         }
 
         ctx.fill_rect(Rect::new(b.x, b.bottom() - 1, b.w, 1), theme.border);
@@ -1731,6 +1801,69 @@ mod tests {
         assert!(t.scroll_x() < before, "{} → {}", before, t.scroll_x());
         let (strip, lb, _) = rects(&mut t, ScrollButtons::End);
         assert_eq!((strip.x, lb.x), (0, 144));
+    }
+
+    /// ▾ 탭 목록 버튼(nexa-sql T-96): 기본 끔 = 종전 배치 · 켜면 단일행 넘침에서만 오른쪽 끝 한 칸(◀ ▶ 는 그 왼쪽) ·
+    /// 눌렀다 떼면 요청 한 번(사각형) · 밖에서 떼면 없음 · 탭이 다 들어가면/다중행이면 버튼 없음 · TabAction 은 내지 않는다.
+    #[test]
+    fn list_button_only_on_single_line_overflow_and_reports_once() {
+        let titles: Vec<String> = (0..8).map(|i| format!("tab-{i}")).collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let (mut t, mut inv) = bar_sized(&refs, 7, 200, 28, false);
+        assert_eq!(t.list_button_rect(), None, "기본 끔");
+        t.set_list_button(true);
+        t.paint(&mut ProbeCtx, &Theme::dark());
+        let (strip, lb, rb) = {
+            let lay = t.layout.borrow();
+            (lay.strip, lay.left_btn, lay.right_btn)
+        };
+        let list = t.list_button_rect().expect("넘침 + 켬 = 버튼");
+        assert_eq!(list, Rect::new(172, 0, 28, 28), "오른쪽 끝 한 칸");
+        assert_eq!(
+            (lb, rb),
+            (Rect::new(116, 0, 28, 28), Rect::new(144, 0, 28, 28))
+        );
+        assert_eq!(strip, Rect::new(0, 0, 200 - 84, 28));
+        let r7 = t.tab_rect(7).unwrap();
+        assert!(r7.right() <= strip.right(), "활성 탭은 띠 안: {r7:?}");
+        // 눌렀다 뗌 = 요청 한 번 · 탭 동작은 없다.
+        t.on_event(
+            &InputEvent::MouseDown {
+                x: 180,
+                y: 10,
+                shift: false,
+                primary: false,
+            },
+            &mut inv,
+        );
+        assert_eq!(t.take_list_request(), None, "누른 순간에는 아직");
+        t.on_event(&InputEvent::MouseUp { x: 180, y: 10 }, &mut inv);
+        assert_eq!(t.take_list_request(), Some(list));
+        assert_eq!(t.take_list_request(), None, "1회성");
+        assert_eq!(t.take_action(), None);
+        // 밖에서 떼면 없음.
+        t.on_event(
+            &InputEvent::MouseDown {
+                x: 180,
+                y: 10,
+                shift: false,
+                primary: false,
+            },
+            &mut inv,
+        );
+        t.on_event(&InputEvent::MouseUp { x: 20, y: 10 }, &mut inv);
+        assert_eq!(t.take_list_request(), None);
+        let _ = t.take_action();
+        // 탭이 다 들어가면 버튼 없음.
+        let (mut t, _) = bar_sized(&["a", "b"], 0, 400, 28, false);
+        t.set_list_button(true);
+        t.paint(&mut ProbeCtx, &Theme::dark());
+        assert_eq!(t.list_button_rect(), None);
+        // 다중행이면 넘침이 없으니 버튼 없음.
+        let (mut t, _) = bar_sized(&refs, 7, 200, 28, true);
+        t.set_list_button(true);
+        t.paint(&mut ProbeCtx, &Theme::dark());
+        assert_eq!(t.list_button_rect(), None);
     }
 
     #[test]
