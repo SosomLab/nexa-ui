@@ -185,6 +185,8 @@ impl SetCard<'_> {
         let h = self.measure(dc, w, scale);
         let card = Rect::new(x, y, w, h);
         dc.fill_round_rect(card, px(6.0), th.panel_bg_alt);
+        // 밝은 테마는 카드와 바탕의 색이 같다 — 가는 테두리로 카드의 끝을 보인다.
+        dc.stroke_round_rect(card, px(6.0), th.border, 1.0);
         if self.changed {
             let bar = Rect::new(x, y + px(6.0), px(3.0), h - 2 * px(6.0));
             dc.fill_rect(bar, th.accent);
@@ -288,6 +290,12 @@ mod tests {
         let h = card.measure(&mut dc, 400, 1.0);
         let place = card.paint(&mut dc, &th, (10, 20), 400, 1.0, clip);
         assert_eq!(place.card, Rect::new(10, 20, 400, h));
+        assert!(
+            dc.strokes
+                .iter()
+                .any(|(r, _, c)| *r == place.card && *c == th.border),
+            "the card has an outline (its fill can match the background)"
+        );
         assert_eq!(place.control.h, 28);
         assert!(place.control.y > 20 && place.control.bottom() < 20 + h);
         assert!(place.key.w > 0 && place.key.right() + 24 <= 10 + 400);
