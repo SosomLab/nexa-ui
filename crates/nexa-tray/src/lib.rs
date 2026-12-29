@@ -96,6 +96,14 @@ impl TrayHandle {
     }
 }
 
+/// 앱 아이콘을 넣는다(macOS의 Dock · ⌘Tab) — 묶음(`.app`) 없이 띄운 실행 파일은 Dock에 기본 exec 그림이 뜨므로
+/// 호스트가 제 그림을 넘긴다. `rgba` = 정사각 RGBA(straight alpha) `side × side × 4` 바이트(권장 256).
+/// **메인 스레드 · 이벤트 루프가 돈 뒤**에 부른다. `false` = 넣지 못했다(다른 OS · 메인 스레드가 아님 · 크기가 안 맞음) —
+/// Windows · Linux의 창 아이콘은 호스트가 창을 만들 때 준다(winit `with_window_icon`).
+pub fn set_app_icon(rgba: &[u8], side: u32) -> bool {
+    imp::set_app_icon(rgba, side)
+}
+
 /// [`spawn`]이 `None`일 때 사용자에게 보일 까닭(영어 한 줄 · 호스트가 제 i18n으로 덮어도 된다).
 #[must_use]
 pub fn failure_hint() -> &'static str {
@@ -665,6 +673,11 @@ mod imp {
             }
         }
     }
+
+    /// Windows의 앱 아이콘은 창 아이콘(호스트가 창을 만들 때)과 exe 리소스의 몫이다.
+    pub(super) fn set_app_icon(_rgba: &[u8], _side: u32) -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -861,7 +874,12 @@ mod imp {
         if !icon_ok(c) {
             return core::ptr::null_mut();
         }
-        let side = c.side as isize;
+        image_of(&c.rgba, c.side, ICON_PT, c.template)
+    }
+
+    /// `rgba`(길이 = side × side × 4 — 부르는 쪽이 확인) → 한 변 `pt` 포인트의 `NSImage`(+1). 실패 = nil.
+    unsafe fn image_of(rgba: &[u8], side: u32, pt: f64, template: bool) -> Id {
+        let side = side as isize;
         type Init = unsafe extern "C" fn(
             Id,
             Sel,
@@ -904,24 +922,40 @@ mod imp {
             return core::ptr::null_mut();
         }
         // `icon_ok`가 길이 = side × side × 4를 보장했고, 표현도 같은 크기로 만들었다(미리 곱해도 길이는 같다).
-        let pre = premultiplied(&c.rgba);
+        let pre = premultiplied(rgba);
         core::ptr::copy_nonoverlapping(pre.as_ptr(), px, pre.len());
         let with_size: unsafe extern "C" fn(Id, Sel, NsSize) -> Id =
             std::mem::transmute(objc_msgSend as *const ());
         let img = with_size(
             send(class(c"NSImage"), sel(c"alloc")),
             sel(c"initWithSize:"),
-            NsSize {
-                w: ICON_PT,
-                h: ICON_PT,
-            },
+            NsSize { w: pt, h: pt },
         );
         if !img.is_null() {
             set_id(img, sel(c"addRepresentation:"), rep);
-            set_bool(img, sel(c"setTemplate:"), c.template);
+            set_bool(img, sel(c"setTemplate:"), template);
         }
         release(rep);
         img
+    }
+
+    pub(super) fn set_app_icon(rgba: &[u8], side: u32) -> bool {
+        if side == 0 || rgba.len() != (side as usize) * (side as usize) * 4 || !main_thread() {
+            return false;
+        }
+        let _pool = Pool::new();
+        // SAFETY: 메인 스레드 · 길이를 위에서 확인 · `NSApp`은 nil이어도 메시지가 무해하다 · 그림은 넘긴 뒤 놓는다
+        // (`setApplicationIconImage:`가 제 몫을 잡는다).
+        unsafe {
+            let app = send(class(c"NSApplication"), sel(c"sharedApplication"));
+            let img = image_of(rgba, side, f64::from(side), false);
+            if app.is_null() || img.is_null() {
+                return false;
+            }
+            set_id(app, sel(c"setApplicationIconImage:"), img);
+            release(img);
+        }
+        true
     }
 
     /// 내용을 메뉴 막대에 올린다 — 메뉴는 통째로 다시 깐다(항목 몇 개뿐이다).
@@ -1075,6 +1109,9 @@ mod imp {
         false
     }
     pub(super) fn remove() {}
+    pub(super) fn set_app_icon(_rgba: &[u8], _side: u32) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
