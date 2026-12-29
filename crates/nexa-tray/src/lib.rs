@@ -104,6 +104,15 @@ pub fn set_app_icon(rgba: &[u8], side: u32) -> bool {
     imp::set_app_icon(rgba, side)
 }
 
+/// 앱을 Dock과 앱 전환기(⌘Tab)에 보이거나 숨긴다(macOS — `NSApplication`의 activation policy: 보임 = Regular ·
+/// 숨김 = Accessory = 메뉴 막대 아이콘만). 숨겨도 창은 그대로 띄울 수 있다. 호스트는 **트레이 아이콘이 떠 있을 때만**
+/// 숨긴다(다시 열 길이 없는 앱이 되지 않게). 보이게 할 때는 앱을 앞으로 가져온다(Accessory → Regular 직후에는
+/// 비활성이다). **메인 스레드에서만.** `false` = 하지 못했다(다른 OS · 메인 스레드가 아님) — Windows · Linux는
+/// 창을 숨기면 작업 표시줄에서 사라지므로 따로 할 일이 없다.
+pub fn set_dock_visible(visible: bool) -> bool {
+    imp::set_dock_visible(visible)
+}
+
 /// [`spawn`]이 `None`일 때 사용자에게 보일 까닭(영어 한 줄 · 호스트가 제 i18n으로 덮어도 된다).
 #[must_use]
 pub fn failure_hint() -> &'static str {
@@ -678,6 +687,9 @@ mod imp {
     pub(super) fn set_app_icon(_rgba: &[u8], _side: u32) -> bool {
         false
     }
+    pub(super) fn set_dock_visible(_visible: bool) -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -939,6 +951,25 @@ mod imp {
         img
     }
 
+    pub(super) fn set_dock_visible(visible: bool) -> bool {
+        if !main_thread() {
+            return false;
+        }
+        let _pool = Pool::new();
+        // SAFETY: 메인 스레드 · 인자는 정수 하나(`NSApplicationActivationPolicy`: 0 = Regular · 1 = Accessory)와 BOOL.
+        unsafe {
+            let app = send(class(c"NSApplication"), sel(c"sharedApplication"));
+            if app.is_null() {
+                return false;
+            }
+            set_isize(app, sel(c"setActivationPolicy:"), isize::from(!visible));
+            if visible {
+                set_bool(app, sel(c"activateIgnoringOtherApps:"), true);
+            }
+        }
+        true
+    }
+
     pub(super) fn set_app_icon(rgba: &[u8], side: u32) -> bool {
         if side == 0 || rgba.len() != (side as usize) * (side as usize) * 4 || !main_thread() {
             return false;
@@ -1110,6 +1141,9 @@ mod imp {
     }
     pub(super) fn remove() {}
     pub(super) fn set_app_icon(_rgba: &[u8], _side: u32) -> bool {
+        false
+    }
+    pub(super) fn set_dock_visible(_visible: bool) -> bool {
         false
     }
 }
