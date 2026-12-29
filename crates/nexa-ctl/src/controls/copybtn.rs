@@ -39,6 +39,8 @@ pub struct CopyBtn {
     hover: bool,
     pressed_at: Option<Instant>,
     feedback: Duration,
+    /// 아이콘 옆에 적는 낱말(비면 아이콘만).
+    label: String,
 }
 
 impl Default for CopyBtn {
@@ -56,7 +58,29 @@ impl CopyBtn {
             hover: false,
             pressed_at: None,
             feedback: Duration::from_millis(COPY_FEEDBACK_MS),
+            label: String::new(),
         }
+    }
+
+    /// 아이콘 옆에 낱말을 적는다 — 아이콘과 낱말이 한 버튼이다(한 줄에 무엇을 복사하는지 다른 버튼이 둘 이상일 때).
+    /// 빈 글 = 아이콘만(기본).
+    pub fn set_label(&mut self, label: impl Into<String>) {
+        self.label = label.into();
+    }
+
+    /// 낱말.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// 높이 `h`인 버튼에 맞는 넓이 — 아이콘만이면 정사각, 낱말이 있으면 아이콘 + 낱말 + 안쪽 여백.
+    pub fn width_for(&self, dc: &mut dyn DrawCtx, h: i32, scale: f32) -> i32 {
+        if self.label.is_empty() {
+            return h;
+        }
+        let px = |v: f32| (v * scale).round() as i32;
+        h + dc.text_width(&self.label) + px(8.0)
     }
 
     /// 복귀 시간(범위 밖은 범위로 당긴다).
@@ -144,10 +168,20 @@ impl CopyBtn {
         };
         dc.fill_round_rect_alpha(r, px(3.0), bg_color, bg_alpha * alpha);
         dc.stroke_round_rect_alpha(r, px(3.0), border, 1.0, alpha);
+        // 낱말이 있으면 아이콘은 왼쪽의 정사각 칸에, 낱말은 그 오른쪽에(같은 색 — 체크일 때 함께 녹색).
+        let cell = if self.label.is_empty() {
+            r.w
+        } else {
+            r.h.min(r.w)
+        };
         let sz = px(icon_px)
-            .min((r.w - px(2.0)).max(1))
+            .min((cell - px(2.0)).max(1))
             .min((r.h - px(2.0)).max(1));
-        let at = Rect::new(r.x + (r.w - sz) / 2, r.y + (r.h - sz) / 2 + inset, sz, sz);
+        let at = Rect::new(r.x + (cell - sz) / 2, r.y + (r.h - sz) / 2 + inset, sz, sz);
+        if !self.label.is_empty() {
+            let ty = r.y + (r.h - dc.text_height()) / 2 + inset;
+            dc.text(r.x + cell, ty, r, &self.label, icon_color);
+        }
         if matches!(look, CopyLook::Done(_)) {
             draw_check_mark(dc, at, icon_color);
         } else {
@@ -185,6 +219,18 @@ mod tests {
         assert_eq!(b.feedback, Duration::from_millis(COPY_FEEDBACK_MS_MIN));
         b.set_feedback_ms(99_999);
         assert_eq!(b.feedback, Duration::from_millis(COPY_FEEDBACK_MS_MAX));
+    }
+
+    /// 낱말이 붙으면 넓이가 아이콘 칸 + 낱말만큼 늘고, 없으면 정사각이다.
+    #[test]
+    fn a_label_widens_the_button() {
+        let mut b = CopyBtn::new();
+        let mut dc = crate::controls::RecordCtx::with_surface(200, 100);
+        assert_eq!(b.width_for(&mut dc, 20, 1.0), 20);
+        b.set_label("full");
+        assert_eq!(b.label(), "full");
+        let w = dc.text_width("full");
+        assert_eq!(b.width_for(&mut dc, 20, 1.0), 20 + w + 8);
     }
 
     /// hover는 바뀔 때만 알리고, 자리가 없는 버튼은 눌리지 않는다.
