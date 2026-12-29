@@ -20,6 +20,7 @@ pub mod checkbox;
 pub mod colorpanel;
 pub mod colorpick;
 pub mod combo;
+pub mod copybtn;
 pub mod ctxmenu;
 mod editmenu;
 pub mod flash;
@@ -55,6 +56,9 @@ pub use checkbox::Checkbox;
 pub use colorpanel::{rgba_from_hex, rgba_to_hex, ColorPanel};
 pub use colorpick::ColorPicker;
 pub use combo::{CheckCombo, Choose, ChoosePicker, Combo, ComboControl, ComboItem, PopupHit};
+pub use copybtn::{
+    CopyBtn, CopyLook, COPY_FEEDBACK_MS, COPY_FEEDBACK_MS_MAX, COPY_FEEDBACK_MS_MIN, COPY_PRESS_MS,
+};
 pub use ctxmenu::{menu_icons_enabled, set_menu_icons, ContextMenu, CtxItem, MenuIcon};
 pub use editmenu::{set_edit_menu_decor, EditMenu, EditMenuAction, EditMenuCaps, EditMenuDecor};
 pub use flash::{Flash, FlashTone};
