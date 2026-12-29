@@ -3,7 +3,7 @@
 //! (기저 JPEG 디코더는 크기 대비 가치가 낮아 보류 · 사용자는 "파일로 저장"으로 본다).
 //!
 //! 규칙: 손상 입력 = `Err(String)`(패닉 없음) · 픽셀 상한 `max_pixels`(호출자 설정 · 메모리 보호) · 16비트는 상위 바이트 ·
-//! PNG 인터레이스(Adam7) = 7패스 풀이(T-237) · JPEG 기저 = `jpeg` 모듈(프로그레시브는 안내).
+//! PNG 인터레이스(Adam7) = 7패스 풀이(T-237) · JPEG 기저 · 프로그레시브 = `jpeg` 모듈.
 
 use crate::inflate::inflate_zlib;
 use crate::surface::IconImage;
