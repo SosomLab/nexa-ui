@@ -6192,6 +6192,25 @@ impl TextBox {
                     }
                 }
             }
+            // 조합 구간 밑줄(nexa-sql T-589) — 한 줄 상자와 같은 문법(흐린 글 색 · 1 px · 글자 바로 아래). 조합 글 = 표시 글의
+            //   [caret_i, disp_caret) · 이 행에 걸친 몫만, 글자를 그릴 때 쓴 좌표 `w`를 그대로 쓴다(접혀 두 행에 걸치면 행마다 ·
+            //   긴 줄의 보이는 구간 밖 = 좌표 없음 = 그리지 않는다).
+            if preedit_n > 0 {
+                let a = caret_i.max(*start_idx);
+                let e = disp_caret.min(*start_idx + line_len);
+                if a < e {
+                    if let (Some(&xa), Some(&xe)) = (w.get(a - *start_idx), w.get(e - *start_idx)) {
+                        let (ux0, ux1) = ((dx + xa).max(vx0), (dx + xe).min(vx1));
+                        if ux1 > ux0 {
+                            if let Some(r) =
+                                clipv(Rect::new(ux0, ty + th, ux1 - ux0, self.s(1).max(1)))
+                            {
+                                ctx.fill_rect(r, theme.text_dim);
+                            }
+                        }
+                    }
+                }
+            }
             // 캐럿 — 이 줄에 있는 캐럿 전부(다중 커서 · 포커스·깜빡임 위상).
             if (self.base.focused && ctx.caret_on()) || (!self.base.focused && self.idle_caret) {
                 for &(cl, c) in &caret_rows {
@@ -9827,6 +9846,8 @@ mod long_line_tests {
         last_origin: i32,
         /// (x, y, 글자, 클립 안인가)
         glyphs: Vec<(i32, i32, char, bool)>,
+        /// 채움 사각형(색과 함께 · 조합 밑줄 판정).
+        fills: Vec<(Rect, Color)>,
     }
 
     fn tab_px(text: &str, tabw: i32) -> Vec<i32> {
@@ -9844,7 +9865,9 @@ mod long_line_tests {
     }
 
     impl DrawCtx for TabCtx {
-        fn fill_rect(&mut self, _r: Rect, _c: Color) {}
+        fn fill_rect(&mut self, r: Rect, c: Color) {
+            self.fills.push((r, c));
+        }
         fn text_opaque(&mut self, x: i32, y: i32, clip: Rect, t: &str, f: Color, _b: Color) {
             self.text(x, y, clip, t, f);
         }
@@ -9961,6 +9984,103 @@ mod long_line_tests {
             }
         }
         assert_eq!(bad, 0, "띠 표 좌표 · 글자 자리가 참값과 다르다(위 줄들)");
+    }
+
+    /// nexa-sql T-589: 여러 줄 편집기의 조합 밑줄 — 조합 글자 바로 아래, 글자를 그린 좌표와 같은 x 범위(빈 문서 · 여러 줄 ·
+    ///   긴 줄 끝 · 탭 뒤 · 접힌 두 행에 걸칠 때는 행마다). 조합이 없으면 그리지 않는다.
+    #[test]
+    fn multiline_preedit_is_underlined_under_its_glyphs() {
+        let theme = Theme::dark();
+        let long = "a".repeat(LONG_LINE + 1);
+        let wrapped = "a".repeat(200);
+        let mut split_rows = 0usize;
+        let mut cases: Vec<(&str, String, usize, bool)> = vec![
+            ("empty", String::new(), 0, false),
+            ("lines", "first\nsecond line\nthird".into(), 9, false),
+            (
+                "long-end",
+                format!("x\n{long}\ny"),
+                2 + LONG_LINE + 1,
+                false,
+            ),
+            ("tab", "\tab\n\t\tcd".into(), 1, false),
+            ("tab2", "\tab\n\t\tcd".into(), 6, false),
+        ];
+        for c in 30..80 {
+            cases.push(("wrap", wrapped.clone(), c, true));
+        }
+        for (name, text, caret, wrap) in cases {
+            let mut t = TextBox::new("").with_multiline();
+            let mut inv = Invalidations::default();
+            t.set_bounds(Rect::new(0, 0, 400, 200), &mut inv);
+            t.set_wrap(wrap);
+            t.set_focused(true);
+            t.set_text(&text);
+            t.edit.set_caret(caret, false);
+            let mut cx = TabCtx {
+                tabw: 28,
+                ..TabCtx::default()
+            };
+            // 조합 전 = 밑줄 없음(기준: 흐린 글 색의 1 px 채움 수).
+            t.paint(&mut cx, &theme);
+            let th = cx.text_height();
+            let lines = |cx: &TabCtx| -> Vec<Rect> {
+                cx.fills
+                    .iter()
+                    .filter(|(r, c)| r.h == 1 && *c == theme.text_dim)
+                    .map(|(r, _)| *r)
+                    .collect()
+            };
+            let before = lines(&cx);
+            t.set_preedit("한글", &mut inv);
+            let mut cx = TabCtx {
+                tabw: 28,
+                ..TabCtx::default()
+            };
+            t.paint(&mut cx, &theme);
+            let under: Vec<Rect> = lines(&cx)
+                .into_iter()
+                .filter(|r| !before.contains(r))
+                .collect();
+            let glyphs: Vec<(i32, i32)> = cx
+                .glyphs
+                .iter()
+                .filter(|g| (g.2 == '한' || g.2 == '글') && g.3)
+                .map(|g| (g.0, g.1))
+                .collect();
+            assert_eq!(
+                glyphs.len(),
+                2,
+                "{name}@{caret}: 조합 글자 둘이 보여야 한다"
+            );
+            for &(gx, gy) in &glyphs {
+                assert!(
+                    under
+                        .iter()
+                        .any(|r| r.y == gy + th && r.x <= gx && r.right() >= gx + 7),
+                    "{name}@{caret}: 글자 ({gx},{gy}) 아래에 밑줄이 없다 {under:?}"
+                );
+            }
+            let total: i32 = under.iter().map(|r| r.w).sum();
+            assert_eq!(total, 14, "{name}@{caret}: 밑줄 폭 = 조합 글 폭 {under:?}");
+            let rows = if glyphs[0].1 == glyphs[1].1 { 1 } else { 2 };
+            assert_eq!(under.len(), rows, "{name}@{caret}: 행마다 하나 {under:?}");
+            if rows == 2 {
+                split_rows += 1;
+            }
+            // 조합이 끝나면 밑줄도 없다.
+            t.set_preedit("", &mut inv);
+            let mut cx = TabCtx {
+                tabw: 28,
+                ..TabCtx::default()
+            };
+            t.paint(&mut cx, &theme);
+            assert_eq!(lines(&cx).len(), before.len(), "{name}@{caret}");
+        }
+        assert!(
+            split_rows >= 1,
+            "접힌 두 행에 걸친 조합을 한 번은 지나야 한다"
+        );
     }
 
     /// T-588 ⓑ: 탭 폭 설정이 바뀌면(편집 없음) 긴 줄의 띠 표를 다시 재야 한다 — 새로 만든 상자와 좌표 · 가로 스크롤 끝이 같다.
