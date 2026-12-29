@@ -2,6 +2,7 @@
 
 > 시간 역순. 상세는 journal.
 
+- **2026-12-29 (293차 · macOS · nexa-link T-92 ①)** — nexa-sys `taskbar_guard::install`(winit 0.30.13 `TaskbarCreated` 교착 우회 · 추가 · [CONSUMER-CHANGES](CONSUMER-CHANGES.md)) · 이식 원본 nexa-beep `nbeep-plat/src/taskbar_guard.rs` · macOS에서 3-OS clippy만 봤고 Windows 시험은 CI에서.
 - **2026-12-26 (289차 · macOS · nexa-link 검토)** — nexa-tray macOS 아이콘을 미리 곱한 알파로(수정 · [CONSUMER-CHANGES](CONSUMER-CHANGES.md)) · a457de8.
 - **2026-12-26 (288차 · macOS · nexa-link)** — nexa-tray `TrayHandle::is_shown`(추가 · [CONSUMER-CHANGES](CONSUMER-CHANGES.md)) · 287차 아이콘이 macOS CI 러너 메뉴 막대에 뜨는 것을 화면 그림으로 확인 · 1421516.
 - **2026-12-26 (287차 · macOS · nexa-link DR-25)** — **nexa-tray 신규**: 시스템 트레이(아이콘 · 툴팁 · 메뉴 · Windows 알림 영역 · macOS 메뉴 막대 · Linux = 없음 · 의존 0 · 이식 원본 nexa-clip `nclip-plat/src/tray.rs`) · 추가([CONSUMER-CHANGES](CONSUMER-CHANGES.md)) · 시험 4 · 실기 미검증 · 0cefc2e. 참고: 이 PC(rustc 1.101)의 `scripts/check-3os.sh`는 nexa-ctl의 기존 `items_after_test_module` 린트로 세 타깃 모두 빨강이다(이번 변경과 무관 · CI는 초록).

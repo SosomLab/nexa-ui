@@ -26,6 +26,8 @@ pub mod netwatch;
 /// ★ OS 파일 열기 사건(macOS Finder Apple Event `odoc` → 델리게이트 메서드 덧붙임 · 그 밖 OS = argv 경로라 `false`/빈 값 · nexa-sql T-352).
 #[cfg(feature = "gui")]
 pub mod open_files;
+/// ★ winit 0.30.13 `TaskbarCreated` 교착 우회(Windows · 창을 만든 직후 `install(hwnd)` · 그 밖 OS = `false` · nexa-link T-92).
+pub mod taskbar_guard;
 
 /// 네 신호를 한 번에 읽은 스냅샷(호출자가 캐시한다).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
