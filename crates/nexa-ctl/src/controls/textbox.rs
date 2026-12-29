@@ -3703,8 +3703,16 @@ impl TextBox {
     fn wrap_breaks(ctx: &mut dyn DrawCtx, line: &str, avail: i32) -> Vec<u32> {
         let chars: Vec<char> = line.chars().collect();
         let n = chars.len();
-        let mut wpx = Vec::new();
-        ctx.text_prefix_widths(line, &mut wpx);
+        // 긴 줄은 띠 표(정수 좌표 · 캐럿 · 그리기와 같은 값)로 잰다 — 줄 전체를 한 번에 재면(f32 누계) x 가 2^24 px 을 넘는
+        // 자리부터 글자 경계가 어긋나 접는 자리가 그려진 글자와 맞지 않는다(T-588).
+        let wpx = if line.len() >= LONG_LINE {
+            let tab = LongTab::build(ctx, line);
+            tab.span(ctx, line, 0, tab.n).0
+        } else {
+            let mut w = Vec::new();
+            ctx.text_prefix_widths(line, &mut w);
+            w
+        };
         let mut out = Vec::new();
         let mut row_start = 0usize;
         while row_start < n {
@@ -9989,6 +9997,8 @@ mod long_line_tests {
         glyphs: Vec<(i32, i32, char, bool)>,
         /// 채움 사각형(색과 함께 · 조합 밑줄 판정).
         fills: Vec<(Rect, Color)>,
+        /// 줄 전체 측정(`text_prefix_widths`)을 실제 래스터처럼 f32 누계로(2^24 px 뒤에서 정밀도를 잃는다 · T-588).
+        lossy: bool,
     }
 
     fn tab_px(text: &str, tabw: i32) -> Vec<i32> {
@@ -10030,6 +10040,16 @@ mod long_line_tests {
             tab_px(text, self.tabw).last().copied().unwrap_or(0)
         }
         fn text_prefix_widths(&mut self, text: &str, out: &mut Vec<i32>) {
+            if self.lossy {
+                out.clear();
+                out.push(0);
+                let mut x = 0f32;
+                for _ in text.chars() {
+                    x += 7.0;
+                    out.push(x as i32);
+                }
+                return;
+            }
             *out = tab_px(text, self.tabw);
         }
         fn text_prefix_widths_from(&mut self, text: &str, start_rel: i32, out: &mut Vec<i32>) {
@@ -10051,6 +10071,36 @@ mod long_line_tests {
                 self.last_origin = x;
             }
         }
+    }
+
+    /// T-588: x 가 2^24 px 을 넘는 한 줄의 접는 자리 — 줄 전체를 f32 누계로 재면 그 뒤의 행 길이가 어긋난다(글자 7 px · 폭 700 =
+    /// 행마다 정확히 100자여야 한다). 긴 줄은 띠 표(정수 좌표 · 캐럿 · 그리기와 같은 값)로 재므로 끝까지 100자씩.
+    #[test]
+    fn wrap_breaks_stay_exact_past_2_pow_24_px() {
+        // 7 px × 260만 자 = 1820만 px > 2^24(1677만).
+        let n = 2_600_000usize;
+        let line = "a".repeat(n);
+        let mut cx = TabCtx {
+            tabw: 28,
+            lossy: true,
+            ..TabCtx::default()
+        };
+        let breaks = TextBox::wrap_breaks(&mut cx, &line, 700);
+        assert_eq!(breaks.len(), n / 100);
+        let bad = breaks
+            .iter()
+            .enumerate()
+            .find(|(i, b)| **b as usize != (i + 1) * 100);
+        assert_eq!(bad, None, "행이 100자가 아니다(처음 어긋난 행 · 끝 자리)");
+        // 짧은 줄 · 공백 경계 선호는 종전 그대로.
+        let mut cx = TabCtx {
+            tabw: 28,
+            ..TabCtx::default()
+        };
+        assert_eq!(
+            TextBox::wrap_breaks(&mut cx, "aaaa bbbb cccc", 70),
+            vec![10, 14]
+        );
     }
 
     /// T-588 ⓐ: 탭이 든 긴 줄 — 띠 표의 좌표(캐럿 · 클릭)와 그려진 글자 자리가 "줄 시작을 탭 원점으로 잰 참값"과 같아야 한다.
