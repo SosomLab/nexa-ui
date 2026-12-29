@@ -19,5 +19,7 @@ workspace = true
 [features]
 default = ["gui"]
 gui = []
+# `window-alpha` = 창 투명도(`window_alpha` — Windows user32 · macOS objc). 창이 있는 앱이 골라 켠다(기본 꺼짐 — 기존 소비자 불변).
+window-alpha = []
 
 [dependencies]

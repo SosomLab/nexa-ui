@@ -28,6 +28,9 @@ pub mod netwatch;
 pub mod open_files;
 /// ★ winit 0.30.13 `TaskbarCreated` 교착 우회(Windows · 창을 만든 직후 `install(hwnd)` · 그 밖 OS = `false` · nexa-link T-92).
 pub mod taskbar_guard;
+/// ★ 창 투명도(Windows 레이어드 알파 · macOS 틀 뷰 알파 — 창 캡처에서 빠지지 않는 방식 · nexa-clip 이식 · nexa-link 12-30).
+#[cfg(feature = "window-alpha")]
+pub mod window_alpha;
 
 /// 네 신호를 한 번에 읽은 스냅샷(호출자가 캐시한다).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
