@@ -507,8 +507,6 @@ impl FilePicker {
         p
     }
 
-    /// 저장 기본 파일명(저장 모드). ★ 이름의 확장자를 가진 형식 필터가 있으면 그 줄을 고른다(nexa-sql D-448 · 결과 내보내기
-    ///   `report_….xlsx` → 콤보 "Excel (.xlsx)") — 호스트가 형식을 이름으로만 전해도 콤보가 맞는다.
     /// ★ 켜 둘 파일 조작을 정한다([`FileOps`] · 기본 = 모두). 끄면 하던 이름 바꾸기 · 영구 삭제 확인은 접고,
     /// 되돌리기 목록도 비운다(끈 조작을 되돌리기/다시 실행으로 되살리지 않게).
     pub fn set_file_ops(&mut self, ops: FileOps) {
@@ -537,6 +535,8 @@ impl FilePicker {
         self.ops
     }
 
+    /// 저장 기본 파일명(저장 모드). ★ 이름의 확장자를 가진 형식 필터가 있으면 그 줄을 고른다(nexa-sql D-448 · 결과 내보내기
+    ///   `report_….xlsx` → 콤보 "Excel (.xlsx)") — 호스트가 형식을 이름으로만 전해도 콤보가 맞는다.
     pub fn set_default_name(&mut self, name: &str) {
         self.name_box.set_text(name);
         if let Some(i) = self.filter_index_for(name) {
