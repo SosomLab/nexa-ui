@@ -162,6 +162,46 @@ pub struct PickerLabels {
     pub multi_selected: String,
 }
 
+/// ★ 선택기가 **파일 시스템을 바꾸는 조작** 가운데 무엇을 켜 둘지(nexa-link 요청 2026-12-31).
+///
+/// 기본 = [`FileOps::ALL`](모두 켜짐 · 종전 동작 그대로). 끈 조작은 **어느 길로도** 일어나지 않는다 — 키(Delete ·
+/// Shift+Delete) · 우클릭 메뉴(항목 자체가 빠진다) · 버튼(새 폴더 버튼은 사라지고 그 자리는 경로 바가 쓴다) ·
+/// 이름을 한 번 더 천천히 누르기. 고르기만 하면 되는 호스트(설정 파일 하나를 고르는 창 등)가 쓴다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileOps {
+    /// 새 폴더(버튼 · 메뉴).
+    pub new_folder: bool,
+    /// 이름 바꾸기(메뉴 · 고른 이름을 다시 누르기).
+    pub rename: bool,
+    /// 휴지통으로 보내기(Delete · 메뉴의 삭제).
+    pub trash: bool,
+    /// 영구 삭제(Shift+Delete · 두 번).
+    pub delete: bool,
+}
+
+impl FileOps {
+    /// 모두 켜짐(기본).
+    pub const ALL: Self = Self {
+        new_folder: true,
+        rename: true,
+        trash: true,
+        delete: true,
+    };
+    /// 모두 꺼짐 — 고르기만 한다.
+    pub const NONE: Self = Self {
+        new_folder: false,
+        rename: false,
+        trash: false,
+        delete: false,
+    };
+}
+
+impl Default for FileOps {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
 /// 선택기 결과(1회성 · [`FilePicker::take_action`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PickerAction {
@@ -180,6 +220,8 @@ pub enum PickerAction {
 /// 파일 선택기 — 컨트롤 6개를 한 패널에 조립한 **복합 컨트롤**.
 #[derive(Debug)]
 pub struct FilePicker {
+    /// 켜 둔 파일 조작([`FilePicker::set_file_ops`] · 기본 = 모두).
+    ops: FileOps,
     base: ControlBase,
     mode: PickerMode,
     /// 열기 모드에서 다중 선택을 허용하는가(호스트가 용도에 따라 끈다 — 프로젝트 파일 열기 = 단일 · nexa-sql 09-22).
@@ -385,6 +427,7 @@ impl FilePicker {
             entries: Vec::new(),
             menu: ContextMenu::new(),
             menu_row: None,
+            ops: FileOps::ALL,
             rename: None,
             sort_keys: Vec::new(),
             col_order: vec![2, 1, 3],
@@ -466,6 +509,34 @@ impl FilePicker {
 
     /// 저장 기본 파일명(저장 모드). ★ 이름의 확장자를 가진 형식 필터가 있으면 그 줄을 고른다(nexa-sql D-448 · 결과 내보내기
     ///   `report_….xlsx` → 콤보 "Excel (.xlsx)") — 호스트가 형식을 이름으로만 전해도 콤보가 맞는다.
+    /// ★ 켜 둘 파일 조작을 정한다([`FileOps`] · 기본 = 모두). 끄면 하던 이름 바꾸기 · 영구 삭제 확인은 접고,
+    /// 되돌리기 목록도 비운다(끈 조작을 되돌리기/다시 실행으로 되살리지 않게).
+    pub fn set_file_ops(&mut self, ops: FileOps) {
+        if self.ops == ops {
+            return;
+        }
+        self.ops = ops;
+        if !ops.rename {
+            self.rename = None;
+        }
+        if !ops.delete {
+            self.perm_delete_arm = None;
+        }
+        if ops != FileOps::ALL {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+        }
+        if !ops.new_folder {
+            self.new_folder_btn.set_focused(false);
+        }
+        self.layout();
+    }
+
+    /// 켜 둔 파일 조작.
+    pub fn file_ops(&self) -> FileOps {
+        self.ops
+    }
+
     pub fn set_default_name(&mut self, name: &str) {
         self.name_box.set_text(name);
         if let Some(i) = self.filter_index_for(name) {
@@ -2029,6 +2100,9 @@ impl FilePicker {
     }
 
     fn make_new_folder(&mut self) {
+        if !self.ops.new_folder {
+            return;
+        }
         let base = self.labels.new_folder_name.clone();
         let mut name = base.clone();
         let mut n = 2;
@@ -2051,6 +2125,9 @@ impl FilePicker {
 
     /// ★ 인라인 이름 바꾸기 시작(사용자 10-22): 그 행의 이름 칸 자리에 편집 상자 · 파일은 확장자를 뺀 이름만 선택.
     fn begin_rename(&mut self, row: usize) {
+        if !self.ops.rename {
+            return;
+        }
         let Some((path, is_dir)) = self
             .grid
             .rows()
@@ -2285,6 +2362,14 @@ impl FilePicker {
     /// `permanent`(Shift+Delete) = 2단(같은 항목을 5초 안에 한 번 더) 영구 삭제(폴더는 통째로).
     /// 실패 = `err_delete` + OS 원문 · 성공 = 다시 읽고 **그 아래 행**(없으면 위 행) 선택.
     fn delete_row(&mut self, row: usize, permanent: bool) {
+        // 끈 조작은 어느 길(키 · 메뉴)로 와도 하지 않는다 — Shift+Delete가 꺼져 있다고 휴지통으로 돌리지도 않는다.
+        if !(if permanent {
+            self.ops.delete
+        } else {
+            self.ops.trash
+        }) {
+            return;
+        }
         let Some((path, is_dir)) = self
             .grid
             .rows()
@@ -2391,14 +2476,20 @@ impl FilePicker {
                 CtxItem::item("copy_name", self.labels.menu_copy_name.clone())
                     .with_icon(Some(glyph(GlyphKind::Text))),
             );
-            items.push(CtxItem::item("rename", self.labels.menu_rename.clone()));
-            items.push(CtxItem::item("delete", self.labels.menu_delete.clone()));
+            if self.ops.rename {
+                items.push(CtxItem::item("rename", self.labels.menu_rename.clone()));
+            }
+            if self.ops.trash {
+                items.push(CtxItem::item("delete", self.labels.menu_delete.clone()));
+            }
             items.push(CtxItem::Separator);
         }
-        items.push(
-            CtxItem::item("new_folder", self.labels.new_folder.clone())
-                .with_icon(Some(folder_icon)),
-        );
+        if self.ops.new_folder {
+            items.push(
+                CtxItem::item("new_folder", self.labels.new_folder.clone())
+                    .with_icon(Some(folder_icon)),
+            );
+        }
         items.push(
             CtxItem::item("refresh", self.labels.menu_refresh.clone())
                 .with_icon(Some(glyph(GlyphKind::Refresh))),
@@ -2629,7 +2720,12 @@ impl FilePicker {
         // 1행: ⌂ ← → ↑ · 브레드크럼(편집 = 같은 자리 상자) · 새 폴더 (nexa-dir2 경로 바 · 사용자 09-15)
         let y = b.y + pad;
         let nav_w = row;
-        let nf_w = self.s(BTN_W + 20);
+        // 새 폴더를 껐으면 버튼이 없다 — 그 자리까지 경로 바가 쓴다.
+        let (nf_w, nf_gap) = if self.ops.new_folder {
+            (self.s(BTN_W + 20), gap)
+        } else {
+            (0, 0)
+        };
         let mut nx = x0;
         let step = nav_w + self.s(2);
         for btn in [
@@ -2645,7 +2741,7 @@ impl FilePicker {
         self.new_folder_btn
             .set_bounds(Rect::new(x1 - nf_w, y, nf_w, row), &mut inv);
         self.path_box
-            .set_bounds(Rect::new(nx, y, (x1 - nf_w - gap) - nx, row), &mut inv);
+            .set_bounds(Rect::new(nx, y, (x1 - nf_w - nf_gap) - nx, row), &mut inv);
         self.sync_nav_buttons();
         // 하단 2행(아래에서 위로)
         let y_btn = b.bottom() - pad - row;
@@ -2712,7 +2808,7 @@ impl FilePicker {
     /// 포커스 규칙 — MouseDown마다 누른 곳 하나만.
     fn own_focus(&mut self, p: Point) {
         let up = self.up_btn.bounds().contains(p);
-        let nf = self.new_folder_btn.bounds().contains(p);
+        let nf = self.ops.new_folder && self.new_folder_btn.bounds().contains(p);
         let ok = self.ok_btn.bounds().contains(p);
         let cancel = self.cancel_btn.bounds().contains(p);
         let path = self.path_editing && self.path_box.bounds().contains(p);
@@ -3148,7 +3244,9 @@ impl Widget for FilePicker {
             self.home_btn.on_event(ev, inv);
             self.back_btn.on_event(ev, inv);
             self.fwd_btn.on_event(ev, inv);
-            self.new_folder_btn.on_event(ev, inv);
+            if self.ops.new_folder {
+                self.new_folder_btn.on_event(ev, inv);
+            }
             self.ok_btn.on_event(ev, inv);
             self.cancel_btn.on_event(ev, inv);
             self.hidden_chk.on_event(ev, inv);
@@ -3488,7 +3586,9 @@ impl Widget for FilePicker {
         self.back_btn.paint(ctx, theme);
         self.fwd_btn.paint(ctx, theme);
         self.up_btn.paint(ctx, theme);
-        self.new_folder_btn.paint(ctx, theme);
+        if self.ops.new_folder {
+            self.new_folder_btn.paint(ctx, theme);
+        }
         if self.path_editing {
             self.path_box.paint(ctx, theme);
         } else {
@@ -3751,6 +3851,136 @@ mod tests {
         assert!(!d.join("z.sql").exists(), "두 번째 = 영구 삭제");
         settle(&mut p);
         assert_eq!(names(&p).len(), before.len() - 1);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// ★ 끈 파일 조작은 어느 길로도 일어나지 않는다(nexa-link 요청 2026-12-31): 키(Delete · Shift+Delete 두 번) ·
+    /// 우클릭 메뉴(항목이 없다 · 식별자를 직접 넣어도) · 새 폴더 버튼(자리 자체가 없다) · 이름 다시 누르기(`begin_rename`).
+    /// 기본값은 모두 켜짐 — 메뉴에 세 항목이 그대로 있다.
+    #[test]
+    fn file_ops_turned_off_happen_by_no_route() {
+        let d = temp_dir("ops-off");
+        let mut p = FilePicker::new(
+            PickerMode::Save,
+            Some(&d),
+            vec![FileFilter::new("All", &[])],
+            labels(),
+        );
+        let mut inv = Invalidations::default();
+        p.set_bounds(Rect::new(0, 0, 900, 600), &mut inv);
+        settle(&mut p);
+        assert_eq!(p.file_ops(), FileOps::ALL, "default = everything on");
+        let entries = |d: &Path| -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(d)
+                .expect("dir")
+                .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let before = entries(&d);
+        // 목록의 `a.sql` 줄 위의 한 점.
+        let row = p
+            .grid
+            .rows()
+            .iter()
+            .position(|r| r.label == "a.sql")
+            .expect("a.sql");
+        let g = p.grid.bounds();
+        let at = (g.y..g.bottom())
+            .step_by(4)
+            .map(|y| (g.x + 40, y))
+            .find(|&(x, y)| p.grid.row_hit(x, y).is_some_and(|(r, _)| r == row))
+            .expect("row on screen");
+        let right = InputEvent::RightDown { x: at.0, y: at.1 };
+        let ids = |p: &FilePicker| -> Vec<String> {
+            p.menu.item_ids().iter().map(|s| (*s).to_owned()).collect()
+        };
+        // 기본: 메뉴에 이름 바꾸기 · 삭제 · 새 폴더가 있고 새 폴더 버튼에 자리가 있다.
+        p.on_event(&right, &mut inv);
+        let on = ids(&p);
+        for id in ["rename", "delete", "new_folder"] {
+            assert!(on.iter().any(|i| i == id), "{id} in {on:?}");
+        }
+        p.menu.close();
+        let button = p.new_folder_btn.bounds();
+        let path_w = p.path_box.bounds().w;
+        assert!(button.w > 0);
+        // 같은 키 길이 켜져 있을 때는 닿는다(첫 Shift+Delete = 확인을 걸어 둔다) — 끄면 걸어 둔 것도 풀린다.
+        let shift_delete = InputEvent::Key {
+            key: Key::Delete,
+            shift: true,
+            primary: false,
+        };
+        p.grid.set_selected_row(row);
+        p.grid.set_focused(true);
+        p.on_event(&shift_delete, &mut inv);
+        assert!(p.perm_delete_arm.is_some(), "the key reaches the delete");
+        p.message = None;
+
+        p.set_file_ops(FileOps::NONE);
+        assert!(p.perm_delete_arm.is_none());
+        assert!(p.new_folder_btn.bounds().w == 0 && p.path_box.bounds().w > path_w);
+        // 우클릭 메뉴: 세 항목이 없다(열기 · 새로 고침은 그대로).
+        p.on_event(&right, &mut inv);
+        let off = ids(&p);
+        for id in ["rename", "delete", "new_folder"] {
+            assert!(!off.iter().any(|i| i == id), "{id} in {off:?}");
+        }
+        assert!(off.iter().any(|i| i == "open") && off.iter().any(|i| i == "refresh"));
+        p.menu.close();
+        // 식별자가 직접 와도 하지 않는다.
+        p.menu_row = Some(row);
+        for id in ["rename", "delete", "new_folder"] {
+            p.menu_pick(id);
+        }
+        assert!(p.rename.is_none());
+        // 키: Delete · Shift+Delete 두 번.
+        p.grid.set_selected_row(row);
+        p.grid.set_focused(true);
+        for shift in [false, true, true] {
+            p.on_event(
+                &InputEvent::Key {
+                    key: Key::Delete,
+                    shift,
+                    primary: false,
+                },
+                &mut inv,
+            );
+        }
+        assert!(p.perm_delete_arm.is_none() && p.message.is_none());
+        // 버튼이 있던 자리를 눌러도 · 이름을 다시 눌러도(그 길의 끝 `begin_rename`).
+        let (bx, by) = (button.x + button.w / 2, button.y + button.h / 2);
+        p.on_event(
+            &InputEvent::MouseDown {
+                x: bx,
+                y: by,
+                shift: false,
+                primary: false,
+            },
+            &mut inv,
+        );
+        p.on_event(&InputEvent::MouseUp { x: bx, y: by }, &mut inv);
+        p.begin_rename(row);
+        p.make_new_folder();
+        assert!(p.rename.is_none() && p.undo_stack.is_empty());
+        settle(&mut p);
+        assert_eq!(entries(&d), before, "nothing on the disk changed");
+
+        // 하나씩 따로 켠다: 새 폴더만 켜면 새 폴더만 되고, Shift+Delete가 꺼져 있다고 휴지통으로 돌지 않는다.
+        p.set_file_ops(FileOps {
+            new_folder: true,
+            ..FileOps::NONE
+        });
+        assert!(p.new_folder_btn.bounds().w > 0);
+        p.make_new_folder();
+        p.begin_rename(row);
+        p.delete_row(row, false);
+        p.delete_row(row, true);
+        p.delete_row(row, true);
+        assert!(p.rename.is_none());
+        assert_eq!(entries(&d).len(), before.len() + 1, "only the new folder");
+        assert!(d.join("a.sql").is_file());
         let _ = std::fs::remove_dir_all(&d);
     }
 
