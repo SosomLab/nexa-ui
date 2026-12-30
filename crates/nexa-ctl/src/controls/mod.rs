@@ -35,6 +35,7 @@ pub mod pulldown;
 pub mod radio;
 pub mod scroll;
 pub mod searchbox;
+pub mod setbar;
 pub mod setcard;
 pub mod splitter;
 pub mod statusbar;
@@ -78,6 +79,7 @@ pub use scroll::{
     fast_scroll, set_fast_scroll, FastScroll, HudStyle, ScrollAccel, ScrollBars, SpeedHud, TextHud,
 };
 pub use searchbox::{SearchBox, SearchEvent, SearchToggle};
+pub use setbar::{card_pass, paint_note, CardPass, PassTally, SetNote, SettingsBar};
 pub use setcard::{query_hit, wrap_words, CardPlace, CardTone, SetCard};
 pub use splitter::{SplitAxis, SplitBand, SplitEvent, Splitter};
 pub use statusbar::{StatusBar, StatusMarker, StatusPart, StatusSeg};
