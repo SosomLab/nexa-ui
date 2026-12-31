@@ -26,6 +26,8 @@ pub mod netwatch;
 /// ★ OS 파일 열기 사건(macOS Finder Apple Event `odoc` → 델리게이트 메서드 덧붙임 · 그 밖 OS = argv 경로라 `false`/빈 값 · nexa-sql T-352).
 #[cfg(feature = "gui")]
 pub mod open_files;
+/// ★ OS의 밝게/어둡게를 직접 읽는다(Windows 레지스트리 · 그 밖 OS = `None` · 프로세스 0 · nexa-link 01-01).
+pub mod os_theme;
 /// ★ winit 0.30.13 `TaskbarCreated` 교착 우회(Windows · 창을 만든 직후 `install(hwnd)` · 그 밖 OS = `false` · nexa-link T-92).
 pub mod taskbar_guard;
 /// ★ 창 투명도(Windows 레이어드 알파 · macOS 틀 뷰 알파 — 창 캡처에서 빠지지 않는 방식 · nexa-clip 이식 · nexa-link 12-30).
