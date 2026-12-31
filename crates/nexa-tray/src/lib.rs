@@ -113,6 +113,16 @@ pub fn set_dock_visible(visible: bool) -> bool {
     imp::set_dock_visible(visible)
 }
 
+/// Dock 아이콘을 눌러 앱을 다시 부를 때(macOS — 보이는 창이 하나도 없을 때의 `applicationShouldHandleReopen`)
+/// `on_reopen`을 부른다. 창을 닫으면 숨기는 앱은 Dock 아이콘이 남아 있어도 눌러서 아무 일이 없다 — 호스트가 여기서
+/// 창을 되살린다. 콜백은 **메인 스레드**에서 불린다(짧게 — 이벤트 루프에 알리기만 한다).
+/// 앱 대리자(winit이 제 것을 등록한다)의 클래스에 그 메서드가 없을 때만 더한다 — 이미 있으면 건드리지 않는다.
+/// **메인 스레드 · 이벤트 루프가 돈 뒤**(대리자가 등록된 뒤)에 한 번만 부른다.
+/// `false` = 걸지 못했다(다른 OS · 메인 스레드가 아님 · 대리자가 없음 · 이미 그 메서드가 있음 · 두 번째 호출).
+pub fn on_dock_reopen<F: Fn() + Send + Sync + 'static>(on_reopen: F) -> bool {
+    imp::on_dock_reopen(Box::new(on_reopen))
+}
+
 /// [`spawn`]이 `None`일 때 사용자에게 보일 까닭(영어 한 줄 · 호스트가 제 i18n으로 덮어도 된다).
 #[must_use]
 pub fn failure_hint() -> &'static str {
@@ -690,6 +700,9 @@ mod imp {
     pub(super) fn set_dock_visible(_visible: bool) -> bool {
         false
     }
+    pub(super) fn on_dock_reopen(_on_reopen: Box<dyn Fn() + Send + Sync>) -> bool {
+        false
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -720,6 +733,7 @@ mod imp {
         fn objc_allocateClassPair(superclass: Id, name: *const c_char, extra: usize) -> Id;
         fn objc_registerClassPair(cls: Id);
         fn class_addMethod(cls: Id, sel: Sel, imp: Imp, types: *const c_char) -> i8;
+        fn object_getClass(obj: Id) -> Id;
         fn objc_autoreleasePoolPush() -> *mut c_void;
         fn objc_autoreleasePoolPop(pool: *mut c_void);
     }
@@ -970,6 +984,67 @@ mod imp {
         true
     }
 
+    static ON_REOPEN: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+    /// `- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible` —
+    /// 보이는 창이 없을 때만 호스트에 알린다. `YES` = 나머지는 AppKit이 하던 대로.
+    unsafe extern "C" fn reopen_imp(_this: Id, _sel: Sel, _app: Id, visible: i8) -> i8 {
+        if visible == 0 {
+            if let Some(cb) = ON_REOPEN.get() {
+                cb();
+            }
+        }
+        1
+    }
+
+    /// `cls`에 다시 부르기 메서드를 더한다. 이미 있으면(클래스 자신의 것) 더하지 않고 `false`.
+    unsafe fn add_reopen(cls: Id) -> bool {
+        let imp: Imp =
+            std::mem::transmute(reopen_imp as unsafe extern "C" fn(Id, Sel, Id, i8) -> i8);
+        // 형식 글: BOOL 반환 · self · _cmd · id · BOOL(arm64의 BOOL = `B` · x86_64 = `c`).
+        let types = if cfg!(target_arch = "aarch64") {
+            c"B@:@B"
+        } else {
+            c"c@:@c"
+        };
+        class_addMethod(
+            cls,
+            sel(c"applicationShouldHandleReopen:hasVisibleWindows:"),
+            imp,
+            types.as_ptr(),
+        ) != 0
+    }
+
+    pub(super) fn on_dock_reopen(on_reopen: Box<dyn Fn() + Send + Sync>) -> bool {
+        if !main_thread() {
+            return false;
+        }
+        let _pool = Pool::new();
+        // SAFETY: 메인 스레드 · 인자 없는 메시지 둘과 런타임 조회 · 대리자가 nil이면 그만둔다.
+        unsafe {
+            let app = send(class(c"NSApplication"), sel(c"sharedApplication"));
+            let delegate = send(app, sel(c"delegate"));
+            if delegate.is_null() {
+                return false;
+            }
+            // 대리자가 이미 답하는 메서드면(제 것이든 물려받은 것이든) 덮지 않는다.
+            let f: unsafe extern "C" fn(Id, Sel, Sel) -> i8 =
+                std::mem::transmute(objc_msgSend as *const ());
+            let has = f(
+                delegate,
+                sel(c"respondsToSelector:"),
+                sel(c"applicationShouldHandleReopen:hasVisibleWindows:"),
+            ) != 0;
+            if has || ON_REOPEN.get().is_some() {
+                return false;
+            }
+            if !add_reopen(object_getClass(delegate)) {
+                return false;
+            }
+            ON_REOPEN.set(on_reopen).is_ok()
+        }
+    }
+
     pub(super) fn set_app_icon(rgba: &[u8], side: u32) -> bool {
         if side == 0 || rgba.len() != (side as usize) * (side as usize) * 4 || !main_thread() {
             return false;
@@ -1123,6 +1198,50 @@ mod imp {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+
+        /// 시험용 클래스에 메서드를 더하고 OS가 부르듯 메시지를 보낸다(앱 · 창 · 대리자 없이).
+        #[test]
+        fn reopen_is_added_once_and_tells_the_host_only_when_no_window_is_visible() {
+            // SAFETY: 이 시험만 쓰는 새 클래스 · 메시지의 서명은 더한 메서드와 같다.
+            unsafe {
+                let cls =
+                    objc_allocateClassPair(class(c"NSObject"), c"NexaTrayReopenTest".as_ptr(), 0);
+                assert!(!cls.is_null());
+                objc_registerClassPair(cls);
+                assert!(add_reopen(cls), "added to a class that lacks it");
+                assert!(!add_reopen(cls), "never replaced once it is there");
+                let _ = ON_REOPEN.set(Box::new(|| {
+                    CALLS.fetch_add(1, Ordering::SeqCst);
+                }));
+                let obj = send(cls, sel(c"new"));
+                let s = sel(c"applicationShouldHandleReopen:hasVisibleWindows:");
+                let call: unsafe extern "C" fn(Id, Sel, Id, i8) -> i8 =
+                    std::mem::transmute(objc_msgSend as *const ());
+                assert_eq!(call(obj, s, core::ptr::null_mut(), 1), 1);
+                assert_eq!(
+                    CALLS.load(Ordering::SeqCst),
+                    0,
+                    "a window is visible: nothing to do"
+                );
+                assert_eq!(call(obj, s, core::ptr::null_mut(), 0), 1);
+                assert_eq!(
+                    CALLS.load(Ordering::SeqCst),
+                    1,
+                    "no window: the host is told"
+                );
+                release(obj);
+            }
+            // 메인 스레드가 아니면(시험 스레드) 공개 함수는 걸지 않는다.
+            assert!(!on_dock_reopen(Box::new(|| {})));
+        }
+    }
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -1144,6 +1263,9 @@ mod imp {
         false
     }
     pub(super) fn set_dock_visible(_visible: bool) -> bool {
+        false
+    }
+    pub(super) fn on_dock_reopen(_on_reopen: Box<dyn Fn() + Send + Sync>) -> bool {
         false
     }
 }
